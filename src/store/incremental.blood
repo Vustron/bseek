@@ -337,13 +337,14 @@ pub fn patch_workspace_in_db(
   }
 }
 
-/// Unified workspace synchronizer: skips clean repos, incrementally patches dirty files, and compacts bloat.
-pub fn sync_workspace(
+/// Unified workspace synchronizer running against an already-open `sql.Db` (avoids reopening SQLite in persistent MCP sessions).
+/// Compares `manifest.bin` BEFORE loading `vectors.i8` so clean checks never decode multi-megabyte vector slabs.
+pub fn sync_workspace_in_db(
   root: str,
   force_rebuild: bool,
-) -> SyncReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+) -> SyncReport needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
   let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
-  let db_path = bseek.scanner.walk.join_path(idx_dir, "lexical.sqlite")
+  let meta_path = bseek.scanner.walk.join_path(idx_dir, "meta.bin")
   let cfg = bseek.search.embed.load_embed_config(root)
   let backend = bseek.search.embed.active_backend_label(root, cfg)
 
@@ -359,45 +360,52 @@ pub fn sync_workspace(
   }
 
   if !force_rebuild {
-    let has_db = std.sys.Fs.exists(db_path) ?? false
-    if has_db {
+    let has_meta = std.sys.Fs.exists(meta_path) ?? false
+    if has_meta {
       match bseek.store.manifest.load_manifest(root) {
         .Some(prev_m) => {
-          match bseek.scanner.walk.load_arena(root) {
-            .Some(prev_a) => {
-              match bseek.store.span.load_spans(root) {
-                .Some(prev_s) => {
-                  match bseek.search.vector.load_vectors(root) {
-                    .Some(prev_v) => {
-                      if prev_v.chunk_count.to_u64() == prev_s.records.len() {
-                        delta = bseek.store.manifest.diff_manifests(prev_m, curr_manifest)
-                        let prev_stats = chunk_stats(prev_s)
-                        if !delta.is_dirty {
-                          return SyncReport {
-                            mode: "clean",
-                            added: 0,
-                            modified: 0,
-                            deleted: 0,
-                            unchanged: delta.unchanged,
-                            total_nodes: pruned.arena.nodes.len(),
-                            total_bytes: pruned.arena.total_bytes,
-                            pruned_files: pruned.pruned_files,
-                            live_chunks: prev_stats.live,
-                            tombstones: prev_stats.tombstones,
-                            reindexed_chunks: 0,
-                            dense_applied: 0,
-                            dropped_chunk_ids: [],
-                            embed_backend: backend,
-                            fts_mode: "cached",
-                            fts_deleted: 0,
-                          }
-                        }
-                        if !should_compact(prev_stats.live, prev_stats.tombstones) {
-                          bseek.scanner.prune.save_tier0_pruned(root, pruned)?
-                          let patch_spans = prev_s
-                          let patch_vecs = prev_v
-                          let report = provide { sql.sqlite.Open(db_path, .{}) } {
-                            patch_workspace_in_db(
+          delta = bseek.store.manifest.diff_manifests(prev_m, curr_manifest)
+          if !delta.is_dirty {
+            match bseek.store.span.load_spans(root) {
+              .Some(prev_s) => {
+                if bseek.search.vector.vectors_file_matches_count(root, prev_s.records.len()) {
+                  let prev_stats = chunk_stats(prev_s)
+                  return SyncReport {
+                    mode: "clean",
+                    added: 0,
+                    modified: 0,
+                    deleted: 0,
+                    unchanged: delta.unchanged,
+                    total_nodes: pruned.arena.nodes.len(),
+                    total_bytes: pruned.arena.total_bytes,
+                    pruned_files: pruned.pruned_files,
+                    live_chunks: prev_stats.live,
+                    tombstones: prev_stats.tombstones,
+                    reindexed_chunks: 0,
+                    dense_applied: 0,
+                    dropped_chunk_ids: [],
+                    embed_backend: backend,
+                    fts_mode: "cached",
+                    fts_deleted: 0,
+                  }
+                }
+              },
+              .None => {},
+            }
+          } else {
+            match bseek.scanner.walk.load_arena(root) {
+              .Some(prev_a) => {
+                match bseek.store.span.load_spans(root) {
+                  .Some(prev_s) => {
+                    match bseek.search.vector.load_vectors(root) {
+                      .Some(prev_v) => {
+                        if prev_v.chunk_count.to_u64() == prev_s.records.len() {
+                          let prev_stats = chunk_stats(prev_s)
+                          if !should_compact(prev_stats.live, prev_stats.tombstones) {
+                            bseek.scanner.prune.save_tier0_pruned(root, pruned)?
+                            let patch_spans = prev_s
+                            let patch_vecs = prev_v
+                            return patch_workspace_in_db(
                               root,
                               prev_m,
                               curr_manifest,
@@ -410,18 +418,17 @@ pub fn sync_workspace(
                               backend,
                             )?
                           }
-                          return report
+                          rebuild_mode = "compact"
                         }
-                        rebuild_mode = "compact"
-                      }
-                    },
-                    .None => {},
-                  }
-                },
-                .None => {},
-              }
-            },
-            .None => {},
+                      },
+                      .None => {},
+                    }
+                  },
+                  .None => {},
+                }
+              },
+              .None => {},
+            }
           }
         },
         .None => {},
@@ -431,12 +438,8 @@ pub fn sync_workspace(
 
   // Full rebuild (first scan, `-m rescan`, dimension upgrade, or automatic tombstone compaction).
   bseek.scanner.prune.save_tier0_pruned(root, pruned)?
-  let spans = provide { sql.sqlite.Open(db_path, .{}) } {
-    bseek.search.lexical.index_workspace_lexical(root, pruned.arena)?
-  }
-  let fts_native = provide { sql.sqlite.Open(db_path, .{}) } {
-    bseek.search.lexical.is_native_delete_enabled()?
-  }
+  let spans = bseek.search.lexical.index_workspace_lexical(root, pruned.arena)?
+  let fts_native = bseek.search.lexical.is_native_delete_enabled()?
   let vecs = bseek.search.vector.build_vector_store(root, pruned.arena, spans)
   let dense_stats = bseek.search.embed.apply_dense_sidecar(root, pruned.arena, spans, mut vecs)
   bseek.search.vector.save_vectors(root, vecs)?
@@ -460,5 +463,19 @@ pub fn sync_workspace(
     embed_backend: backend,
     fts_mode: if fts_native { "contentless_delete=1" } else { "tombstone" },
     fts_deleted: 0,
+  }
+}
+
+/// Unified workspace synchronizer: skips clean repos without decoding `vectors.i8`, patches dirty files, and compacts bloat.
+pub fn sync_workspace(
+  root: str,
+  force_rebuild: bool,
+) -> SyncReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+  let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
+  std.sys.Fs.make_dir_all(idx_dir)?
+  let db_path = bseek.scanner.walk.join_path(idx_dir, "lexical.sqlite")
+
+  provide { sql.sqlite.Open(db_path, .{}) } {
+    sync_workspace_in_db(root, force_rebuild)?
   }
 }

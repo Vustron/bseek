@@ -400,11 +400,13 @@ pub fn grep_workspace_toon(
   }
 
   let shown: u32 = 0
-  let omitted: u32 = 0
+  let out_tokens = bseek.store.toon.estimate_tokens(out)
+  let budget_capped = false
+  let limit_capped = false
   let fi: u64 = 0
 
   while fi < arena.nodes.len() {
-    if shown >= limit {
+    if shown >= limit || budget_capped {
       break
     }
     let node = arena.nodes[fi]
@@ -439,15 +441,16 @@ pub fn grep_workspace_toon(
             let line_no: u32 = 1
 
             while pos < tlen {
-              if shown >= limit {
-                break
-              }
               let lend = pos
               while lend < tlen && text.byte(lend) != 10 {
                 lend = lend + 1
               }
               let line = text[pos..lend].clone()
               if line_matches_pattern(line, pattern, opts) {
+                if shown >= limit {
+                  limit_capped = true
+                  break
+                }
                 let enc: Option<FileChunkSlot> = if has_spans { find_enclosing_slot(slots, line_no) } else { .None }
                 let handle = match enc {
                   .Some(sl) => "c${sl.chunk_id}",
@@ -464,11 +467,17 @@ pub fn grep_workspace_toon(
                   },
                   .None => "${handle}|${rel}:${line_no}|${fname}|${preview}\n",
                 }
-                if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(row) > max_tokens {
-                  omitted = omitted + 1
-                } else {
-                  out.push(row)
-                  shown = shown + 1
+                let row_tokens = bseek.store.toon.estimate_tokens(row)
+                if out_tokens + row_tokens > max_tokens {
+                  budget_capped = true
+                  break
+                }
+                out.push(row)
+                out_tokens = out_tokens + row_tokens
+                shown = shown + 1
+                if shown >= limit {
+                  limit_capped = true
+                  break
                 }
               }
               pos = if lend < tlen { lend + 1 } else { tlen }
@@ -481,10 +490,12 @@ pub fn grep_workspace_toon(
     fi = fi + 1
   }
 
-  if shown == 0 && omitted == 0 {
+  if shown == 0 && !budget_capped {
     out.push("# no lines matching '${pattern}'\n")
-  } else if omitted > 0 {
-    out.push("# +${omitted} more line matches omitted by token_budget=${max_tokens}\n")
+  } else if budget_capped {
+    out.push("# truncated by token_budget=${max_tokens} (narrow with ext/pattern or raise max_tokens)\n")
+  } else if limit_capped {
+    out.push("# stopped at limit=${limit} (narrow with ext/pattern or raise limit)\n")
   }
   out
 }

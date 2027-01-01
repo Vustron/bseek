@@ -39,7 +39,7 @@ test "scan_tree_pruned skips ignored files and directories during walk and rolls
   }
 }
 
-test "nested .gitignore and ! negation prune Laravel cache/logs while keeping negated entries and siblings" {
+test "nested .gitignore and ! negation prune subdirs while storage/app and bootstrap/cache skip the walk directly" {
   let neg_rules: Vec<str> = ["*.log", "!important.log", "build/*", "!build/keep/"]
   assert bseek.scanner.prune.is_path_ignored("debug.log", neg_rules)
   assert !bseek.scanner.prune.is_path_ignored("important.log", neg_rules)
@@ -49,23 +49,28 @@ test "nested .gitignore and ! negation prune Laravel cache/logs while keeping ne
 
   provide { std.sys.MemFs } {
     let root = "laravel_gi_repo"
+    std.sys.Fs.make_dir_all("${root}/gen/cache")?
+    std.sys.Fs.make_dir_all("${root}/var/logs")?
+    std.sys.Fs.make_dir_all("${root}/var/app/public")?
+    std.sys.Fs.make_dir_all("${root}/storage/app/uploads")?
     std.sys.Fs.make_dir_all("${root}/bootstrap/cache")?
-    std.sys.Fs.make_dir_all("${root}/storage/logs")?
-    std.sys.Fs.make_dir_all("${root}/storage/app/public")?
     std.sys.Fs.make_dir_all("${root}/app/Http")?
 
     std.sys.write_text("${root}/.gitignore", "/vendor\n*.log\n!keep.log\n")?
     std.sys.write_text("${root}/keep.log", "kept-root-log")?
     std.sys.write_text("${root}/debug.log", "pruned-root-log")?
     std.sys.write_text("${root}/bootstrap/app.php", "<?php\nreturn [];\n")?
-    std.sys.write_text("${root}/bootstrap/cache/.gitignore", "*\n!.gitignore\n")?
-    std.sys.write_text("${root}/bootstrap/cache/routes-v7.php", "<?php\n// huge generated route cache\n")?
-    std.sys.write_text("${root}/storage/logs/.gitignore", "*\n!.gitignore\n")?
-    std.sys.write_text("${root}/storage/logs/laravel.log", "huge-runtime-log-payload")?
-    std.sys.write_text("${root}/storage/app/.gitignore", "*\n!public/\n!.gitignore\n")?
-    std.sys.write_text("${root}/storage/app/private.json", "{\"secret\":1}")?
-    std.sys.write_text("${root}/storage/app/public/.gitignore", "*\n!.gitignore\n")?
-    std.sys.write_text("${root}/storage/app/public/upload.txt", "uploaded-file")?
+    std.sys.write_text("${root}/gen/cache/.gitignore", "*\n!.gitignore\n")?
+    std.sys.write_text("${root}/gen/cache/compiled.php", "<?php\n// generated\n")?
+    std.sys.write_text("${root}/var/logs/.gitignore", "*\n!.gitignore\n")?
+    std.sys.write_text("${root}/var/logs/app.log", "runtime-log-payload")?
+    std.sys.write_text("${root}/var/app/.gitignore", "*\n!public/\n!.gitignore\n")?
+    std.sys.write_text("${root}/var/app/private.json", "{\"secret\":1}")?
+    std.sys.write_text("${root}/var/app/public/.gitignore", "*\n!.gitignore\n")?
+    std.sys.write_text("${root}/var/app/public/upload.txt", "uploaded-file")?
+    // Even WITHOUT any .gitignore inside storage/app or bootstrap/cache, the Tier-0 walk skips them directly.
+    std.sys.write_text("${root}/storage/app/uploads/big_export.csv", "col1,col2\n1,2\n")?
+    std.sys.write_text("${root}/bootstrap/cache/routes-v7.php", "<?php\n// huge route cache\n")?
     std.sys.write_text("${root}/app/Http/UserController.php", "<?php\nclass UserController {}\n")?
 
     let pruned = bseek.scanner.prune.scan_tree_pruned(root)?
@@ -75,10 +80,12 @@ test "nested .gitignore and ! negation prune Laravel cache/logs while keeping ne
     assert tree.contains("UserController.php")
     assert tree.contains("app.php")
     assert tree.contains("keep.log")
-    assert !tree.contains("routes-v7.php")
-    assert !tree.contains("laravel.log")
+    assert !tree.contains("compiled.php")
+    assert !tree.contains("app.log")
     assert !tree.contains("private.json")
     assert !tree.contains("upload.txt")
+    assert !tree.contains("big_export.csv")
+    assert !tree.contains("routes-v7.php")
     assert !tree.contains("debug.log")
   }
 }

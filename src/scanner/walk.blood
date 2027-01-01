@@ -79,10 +79,22 @@ pub fn should_skip_index_file(name: str) -> bool {
   }
 }
 
-/// Returns true for generated framework cache or audit paths excluded from search, caller, and grep results.
+/// Returns true for runtime upload/cache subdirectories pruned directly during Tier-0 directory traversal.
+pub fn should_skip_walk_dir(rel_path: str) -> bool {
+  let low = lower_ascii_str(rel_path)
+  low == "storage/app"
+    || low == "storage/logs"
+    || low == "storage/framework"
+    || low == "storage/inertia-devtools"
+    || low == "bootstrap/cache"
+    || low.starts_with(".token-optimizer-audit")
+}
+
+/// Returns true for generated framework cache, upload, or audit paths excluded from search, caller, and grep results.
 pub fn should_skip_index_path(rel_path: str) -> bool {
   let low = lower_ascii_str(rel_path)
   low.starts_with("bootstrap/cache/")
+    || low.starts_with("storage/app/")
     || low.starts_with("storage/framework/")
     || low.starts_with("storage/logs/")
     || low.starts_with("storage/inertia-devtools/")
@@ -304,7 +316,7 @@ fn walk_dir_recursive(
     let st = std.sys.Fs.stat(full_path) ?? { continue }
 
     if st.kind is .Dir {
-      if bseek.scanner.prune.is_stack_entry_ignored(rel_path, true, ignore_stack) {
+      if should_skip_walk_dir(rel_path) || bseek.scanner.prune.is_stack_entry_ignored(rel_path, true, ignore_stack) {
         continue
       }
       let dir_id = bseek.store.arena.push_node(

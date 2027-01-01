@@ -386,3 +386,55 @@ test "php bseek_symbol finds route ::class, static ::, new, use, and type-hint c
     assert !rg.text.contains("routes-v7.php")
   }
 }
+
+test "bseek_grep stops immediately on max_tokens or limit and persistent mcp session caches warm query artifacts" {
+  assert bseek.mcp.server.warm_sync_ttl_ns() >= 30000000000
+
+  provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    let root = "warm_cache_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.Fs.make_dir_all("${root}/storage/app/public")?
+
+    let many_returns = "<?php\nclass TaxService {\n"
+    let r: u32 = 0
+    while r < 40 {
+      many_returns.push("  public function calc_${r}() { return ${r}; }\n")
+      r = r + 1
+    }
+    many_returns.push("}\n")
+    std.sys.write_text("${root}/src/TaxService.php", many_returns)?
+    std.sys.write_text("${root}/src/PayrollService.php", "<?php\nclass PayrollService {\n  public function computeDeductions() {\n    return 42;\n  }\n}\n")?
+    std.sys.write_text("${root}/storage/app/public/dump.php", "<?php\nfunction ignoredStorageFn() { return 99; }\n")?
+
+    let _init = bseek.store.incremental.sync_workspace(root, true)?
+    let session = bseek.mcp.server.new_session(root)
+
+    // 1. Tight max_tokens stops immediately with truncation marker (does not scan/count remaining matches)
+    let capped_budget = bseek.mcp.server.exec_bseek_grep(
+      session,
+      "{\"pattern\":\"return\",\"ext\":\"php\",\"limit\":100,\"max_tokens\":80}",
+    )
+    assert !capped_budget.is_error
+    assert capped_budget.text.contains("truncated by token_budget=80")
+    assert !capped_budget.text.contains("ignoredStorageFn")
+
+    // 2. Tight limit stops immediately with limit marker
+    let capped_limit = bseek.mcp.server.exec_bseek_grep(
+      session,
+      "{\"pattern\":\"return\",\"ext\":\"php\",\"limit\":3,\"max_tokens\":800}",
+    )
+    assert !capped_limit.is_error
+    assert capped_limit.text.contains("stopped at limit=3")
+
+    // 3. Persistent stdio MCP loop keeps SQLite open and populates session RAM cache across consecutive queries
+    let reqs = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_query\",\"arguments\":{\"query\":\"computeDeductions\",\"mode\":\"hybrid\",\"ext\":\"php\"}}}\n"
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_query\",\"arguments\":{\"query\":\"TaxService\",\"mode\":\"lex\",\"ext\":\"php\"}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_grep\",\"arguments\":{\"pattern\":\"computeDeductions\",\"ext\":\"php\",\"limit\":5}}}\n")
+    std.sys.Stdio.Capture.feed_text(reqs)
+    bseek.mcp.server.serve_stdio(root)?
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    assert out.contains("PayrollService.computeDeductions")
+    assert out.contains("TaxService")
+    assert !out.contains("\"isError\":true")
+  }
+}
