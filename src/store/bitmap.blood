@@ -1,0 +1,195 @@
+namespace bseek.store.bitmap
+
+/// Dense word-packed extension bitmaps for instant file-type pre-filtering.
+/// Number of built-in extension buckets (0 = Other, 1..7 = typed groups).
+pub fn bucket_count() -> u64 {
+  8
+}
+
+/// Bitset collection mapping each `ext_id` bucket to a dense `Vec<u64>` bitmask over `file_id`.
+pub struct ExtBitmaps {
+  pub file_count: u32,
+  pub words_per_bucket: u64,
+  pub buckets: Vec<Vec<u64>>,
+  pub counts: Vec<u32>,
+}
+
+/// Allocates empty bitmaps sized for `initial_files`.
+pub fn new_bitmaps(initial_files: u32) -> ExtBitmaps {
+  let words = ((initial_files.to_u64()) + 63) / 64
+  let buckets: Vec<Vec<u64>> = []
+  let counts: Vec<u32> = []
+  let b: u64 = 0
+  while b < bucket_count() {
+    let row: Vec<u64> = []
+    let w: u64 = 0
+    while w < words {
+      row.push(0)
+      w = w + 1
+    }
+    buckets.push(row)
+    counts.push(0)
+    b = b + 1
+  }
+  ExtBitmaps {
+    file_count: initial_files,
+    words_per_bucket: words,
+    buckets: buckets,
+    counts: counts,
+  }
+}
+
+/// Marks `file_id` as belonging to extension bucket `ext_id`.
+pub fn set_bit(mut bm: ExtBitmaps, ext_id: u16, file_id: u32) {
+  let bucket = if (ext_id.to_u64()) < bucket_count() { ext_id.to_u64() } else { 0 }
+  let word_idx = (file_id.to_u64()) / 64
+  let bit_idx = (file_id.to_u64()) & 63
+  let mask: u64 = 1 << bit_idx
+
+  if file_id + 1 > bm.file_count {
+    bm.file_count = file_id + 1
+  }
+  if word_idx >= bm.words_per_bucket {
+    let new_words = word_idx + 1
+    let b: u64 = 0
+    while b < bucket_count() {
+      while bm.buckets[b].len() < new_words {
+        bm.buckets[b].push(0)
+      }
+      b = b + 1
+    }
+    bm.words_per_bucket = new_words
+  }
+
+  let prev = bm.buckets[bucket][word_idx]
+  if (prev & mask) == 0 {
+    bm.buckets[bucket][word_idx] = prev | mask
+    bm.counts[bucket] = bm.counts[bucket] + 1
+  }
+}
+
+/// Returns true if `file_id` matches `ext_id`.
+pub fn has_bit(bm: ExtBitmaps, ext_id: u16, file_id: u32) -> bool {
+  let bucket = if (ext_id.to_u64()) < bucket_count() { ext_id.to_u64() } else { 0 }
+  let word_idx = (file_id.to_u64()) / 64
+  if word_idx >= bm.buckets[bucket].len() {
+    return false
+  }
+  let mask: u64 = 1 << ((file_id.to_u64()) & 63)
+  (bm.buckets[bucket][word_idx] & mask) != 0
+}
+
+/// Computes the bitwise OR mask across multiple extension buckets (e.g., code + docs).
+pub fn union_buckets(bm: ExtBitmaps, ext_ids: Vec<u16>) -> Vec<u64> {
+  let out: Vec<u64> = []
+  let w: u64 = 0
+  while w < bm.words_per_bucket {
+    out.push(0)
+    w = w + 1
+  }
+  for ext_id in ext_ids {
+    let bucket = if (ext_id.to_u64()) < bucket_count() { ext_id.to_u64() } else { 0 }
+    let i: u64 = 0
+    while i < bm.words_per_bucket {
+      out[i] = out[i] | bm.buckets[bucket][i]
+      i = i + 1
+    }
+  }
+  out
+}
+
+/// Checks whether `file_id` is present in a pre-computed union mask.
+pub fn mask_contains(mask_words: Vec<u64>, file_id: u32) -> bool {
+  let word_idx = (file_id.to_u64()) / 64
+  if word_idx >= mask_words.len() {
+    return false
+  }
+  let bit: u64 = 1 << ((file_id.to_u64()) & 63)
+  (mask_words[word_idx] & bit) != 0
+}
+
+/// Serializes extension bitmaps into `.bseek/bitmaps.bin` (magic "BSB1").
+pub fn encode_bitmaps(bm: ExtBitmaps) -> std.bytes.Bytes {
+  let total_words = bucket_count() * bm.words_per_bucket
+  let buf = std.bytes.Bytes.with_capacity(16 + (bucket_count() * 4) + (total_words * 8))
+  buf.push_bytes(b"BSB1")
+  buf.push_u32_le(bm.file_count)
+  buf.push_u32_le(bucket_count().to_u32())
+  buf.push_u32_le(bm.words_per_bucket.to_u32())
+
+  let b: u64 = 0
+  while b < bucket_count() {
+    buf.push_u32_le(bm.counts[b])
+    let w: u64 = 0
+    while w < bm.words_per_bucket {
+      buf.push_u64_le(bm.buckets[b][w])
+      w = w + 1
+    }
+    b = b + 1
+  }
+  buf
+}
+
+/// Deserializes `.bseek/bitmaps.bin` back into memory.
+pub fn decode_bitmaps(raw: [u8]) -> Option<ExtBitmaps> {
+  let r = std.bytes.Reader.new(raw)
+  let magic = r.take(4)?
+  if magic[0] != 66 || magic[1] != 83 || magic[2] != 66 || magic[3] != 49 {
+    return .None
+  }
+  let file_count = r.u32_le()?
+  let bcount = (r.u32_le()?).to_u64()
+  let words = (r.u32_le()?).to_u64()
+  if bcount != bucket_count() {
+    return .None
+  }
+
+  let buckets: Vec<Vec<u64>> = []
+  let counts: Vec<u32> = []
+  let b: u64 = 0
+  while b < bcount {
+    counts.push(r.u32_le()?)
+    let row: Vec<u64> = []
+    let w: u64 = 0
+    while w < words {
+      row.push(r.u64_le()?)
+      w = w + 1
+    }
+    buckets.push(row)
+    b = b + 1
+  }
+  .Some(ExtBitmaps {
+    file_count: file_count,
+    words_per_bucket: words,
+    buckets: buckets,
+    counts: counts,
+  })
+}
+
+test "bitmaps set, union, and round-trip binary encoding" {
+  let bm = new_bitmaps(0)
+  set_bit(mut bm, 1, 0)
+  set_bit(mut bm, 1, 65)
+  set_bit(mut bm, 4, 130)
+
+  assert has_bit(bm, 1, 65)
+  assert !has_bit(bm, 4, 65)
+  assert bm.counts[1] == 2
+  assert bm.counts[4] == 1
+
+  let combined = union_buckets(bm, [1, 4])
+  assert mask_contains(combined, 0)
+  assert mask_contains(combined, 65)
+  assert mask_contains(combined, 130)
+  assert !mask_contains(combined, 12)
+
+  let encoded = encode_bitmaps(bm)
+  let decoded = decode_bitmaps(encoded.view_of())
+  match decoded {
+    .Some(restored) => {
+      assert restored.counts[1] == 2
+      assert has_bit(restored, 4, 130)
+    },
+    .None => assert false,
+  }
+}

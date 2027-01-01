@@ -1,6 +1,7 @@
 namespace bseek.store.arena
 
-/// In-memory representation of `.bseek/meta.mmap` + `.bseek/names.zst`.
+/// Flat parent-pointer file arena, binary persistence, and folded WizTree view.
+/// In-memory representation of `.bseek/meta.bin`.
 pub struct FileArena {
   pub root_path: str,
   pub nodes: Vec<bseek.types.FileNode>,
@@ -16,6 +17,11 @@ pub fn new_arena(root_path: str) -> FileArena {
     names: "",
     total_bytes: 0,
   }
+}
+
+/// Returns true if `node` represents a directory.
+pub fn is_dir_node(node: bseek.types.FileNode) -> bool {
+  (node.flags & 1) != 0
 }
 
 /// Appends a file or directory node into the contiguous arena and returns its `u32` ID.
@@ -51,11 +57,35 @@ pub fn push_node(
   id
 }
 
+/// Rolls up descendant byte sizes into parent directories in a single reverse O(N) pass.
+/// Requires parents to have smaller indices than their children (guaranteed by top-down scan).
+pub fn rollup_dir_sizes(mut arena: FileArena) {
+  let sentinel = bseek.types.root_parent()
+  // Reset directory totals first so calling rollup multiple times is idempotent.
+  let k: u64 = 0
+  while k < arena.nodes.len() {
+    if is_dir_node(arena.nodes[k]) {
+      arena.nodes[k].size_bytes = 0
+    }
+    k = k + 1
+  }
+
+  let i = arena.nodes.len()
+  while i > 0 {
+    i = i - 1
+    let parent = arena.nodes[i].parent_idx
+    if parent != sentinel && (parent.to_u64()) < arena.nodes.len() {
+      let sz = arena.nodes[i].size_bytes
+      arena.nodes[parent.to_u64()].size_bytes = arena.nodes[parent.to_u64()].size_bytes + sz
+    }
+  }
+}
+
 /// Slices a single node's base filename out of the packed string pool.
 pub fn node_name(arena: FileArena, idx: u32) -> str {
   let node = arena.nodes[idx.to_u64()]
   let start = node.name_offset.to_u64()
-  let end = start + node.name_len.to_u64()
+  let end = start + (node.name_len.to_u64())
   arena.names[start..end].clone()
 }
 
@@ -82,13 +112,244 @@ pub fn relative_path(arena: FileArena, idx: u32) -> str {
   out
 }
 
-test "arena packs names and reconstructs nested paths" {
+/// Formats raw byte sizes concisely (e.g., "14.2MB", "4.0KB", "512B").
+pub fn format_bytes(bytes: u64) -> str {
+  let gb: u64 = 1073741824
+  let mb: u64 = 1048576
+  let kb: u64 = 1024
+
+  if bytes >= gb {
+    let whole = bytes / gb
+    let tenth = ((bytes % gb) * 10) / gb
+    return "${whole}.${tenth}GB"
+  }
+  if bytes >= mb {
+    let whole = bytes / mb
+    let tenth = ((bytes % mb) * 10) / mb
+    return "${whole}.${tenth}MB"
+  }
+  if bytes >= kb {
+    let whole = bytes / kb
+    let tenth = ((bytes % kb) * 10) / kb
+    return "${whole}.${tenth}KB"
+  }
+  "${bytes}B"
+}
+
+/// Encodes `FileArena` into `.bseek/meta.bin` (magic "BSK1", packed 36-byte FileNodes).
+pub fn encode_arena(arena: FileArena) -> std.bytes.Bytes {
+  let root_len = arena.root_path.len()
+  let names_len = arena.names.len()
+  let node_bytes = arena.nodes.len() * 36
+  let buf = std.bytes.Bytes.with_capacity(28 + root_len + node_bytes + names_len)
+
+  buf.push_bytes(b"BSK1")
+  buf.push_u32_le(1)
+  buf.push_u32_le(arena.nodes.len().to_u32())
+  buf.push_u32_le(root_len.to_u32())
+  buf.push_u32_le(names_len.to_u32())
+  buf.push_u64_le(arena.total_bytes)
+  buf.push_str(arena.root_path)
+
+  for node in arena.nodes {
+    buf.push_u32_le(node.parent_idx)
+    buf.push_u32_le(node.name_offset)
+    buf.push_u16_le(node.name_len)
+    buf.push_u16_le(node.ext_id)
+    buf.push_u32_le(node.flags)
+    buf.push_u64_le(node.size_bytes)
+    buf.push_u64_le(node.mtime_unix.to_u64())
+  }
+
+  buf.push_str(arena.names)
+  buf
+}
+
+/// Decodes `.bseek/meta.bin` back into a `FileArena`.
+pub fn decode_arena(raw: [u8]) -> Option<FileArena> {
+  let r = std.bytes.Reader.new(raw)
+  let magic = r.take(4)?
+  if magic[0] != 66 || magic[1] != 83 || magic[2] != 75 || magic[3] != 49 {
+    return .None
+  }
+  let version = r.u32_le()?
+  if version != 1 {
+    return .None
+  }
+  let node_count = (r.u32_le()?).to_u64()
+  let root_len = (r.u32_le()?).to_u64()
+  let names_len = (r.u32_le()?).to_u64()
+  let total_bytes = r.u64_le()?
+
+  let root_slice = r.take(root_len)?
+  let root_path = std.text.from_utf8_lossy(root_slice)
+
+  let nodes: Vec<bseek.types.FileNode> = []
+  let i: u64 = 0
+  while i < node_count {
+    let parent_idx = r.u32_le()?
+    let name_offset = r.u32_le()?
+    let name_len = r.u16_le()?
+    let ext_id = r.u16_le()?
+    let flags = r.u32_le()?
+    let size_bytes = r.u64_le()?
+    let mtime_raw = r.u64_le()?
+    nodes.push(bseek.types.FileNode {
+      parent_idx: parent_idx,
+      name_offset: name_offset,
+      name_len: name_len,
+      ext_id: ext_id,
+      flags: flags,
+      size_bytes: size_bytes,
+      mtime_unix: mtime_raw.to_i64(),
+    })
+    i = i + 1
+  }
+
+  let names_slice = r.take(names_len)?
+  let names = std.text.from_utf8_lossy(names_slice)
+
+  .Some(FileArena {
+    root_path: root_path,
+    nodes: nodes,
+    names: names,
+    total_bytes: total_bytes,
+  })
+}
+
+/// Renders a WizTree-style, size-sorted, token-budgeted folded directory tree.
+pub fn format_tree_toon(
+  arena: FileArena,
+  max_depth: u32,
+  top_per_dir: u64,
+  max_tokens: u32,
+) -> str {
+  let file_count = count_files(arena)
+  let total_fmt = format_bytes(arena.total_bytes)
+  let out = "root: ${arena.root_path} (${total_fmt}, ${file_count} files)\ncols: path|size|kind\n"
+  append_children_toon(arena, bseek.types.root_parent(), 0, max_depth, top_per_dir, max_tokens, mut out)
+  out
+}
+
+fn count_files(arena: FileArena) -> u32 {
+  let count: u32 = 0
+  for node in arena.nodes {
+    if !is_dir_node(node) {
+      count = count + 1
+    }
+  }
+  count
+}
+
+fn append_children_toon(
+  arena: FileArena,
+  parent_idx: u32,
+  depth: u32,
+  max_depth: u32,
+  top_per_dir: u64,
+  max_tokens: u32,
+  mut out: str,
+) {
+  if depth >= max_depth {
+    return
+  }
+
+  // Collect direct children of `parent_idx`.
+  let children: Vec<u32> = []
+  let idx: u64 = 0
+  while idx < arena.nodes.len() {
+    if arena.nodes[idx].parent_idx == parent_idx {
+      children.push(idx.to_u32())
+    }
+    idx = idx + 1
+  }
+
+  // Sort direct children descending by rolled-up size_bytes.
+  let i: u64 = 0
+  while i < children.len() {
+    let best = i
+    let j = i + 1
+    while j < children.len() {
+      if arena.nodes[children[j].to_u64()].size_bytes > arena.nodes[children[best].to_u64()].size_bytes {
+        best = j
+      }
+      j = j + 1
+    }
+    if best != i {
+      let tmp = children[i]
+      children[i] = children[best]
+      children[best] = tmp
+    }
+    i = i + 1
+  }
+
+  let shown: u64 = 0
+  let omitted: u64 = 0
+  for child_id in children {
+    if shown >= top_per_dir {
+      omitted = omitted + 1
+    } else {
+      let node = arena.nodes[child_id.to_u64()]
+      let indent = make_indent(depth)
+      let name = node_name(arena, child_id)
+      let suffix = if is_dir_node(node) { "/" } else { "" }
+      let kind = if is_dir_node(node) { "dir" } else { "file" }
+      let sz = format_bytes(node.size_bytes)
+      let line = "${indent}${name}${suffix}|${sz}|${kind}\n"
+
+      if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(line) > max_tokens {
+        omitted = omitted + 1
+      } else {
+        out.push(line)
+        shown = shown + 1
+        if is_dir_node(node) && depth + 1 < max_depth {
+          append_children_toon(arena, child_id, depth + 1, max_depth, top_per_dir, max_tokens, mut out)
+        }
+      }
+    }
+  }
+
+  if omitted > 0 {
+    let indent = make_indent(depth)
+    let note = "${indent}# +${omitted} smaller entries folded\n"
+    if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(note) <= max_tokens {
+      out.push(note)
+    }
+  }
+}
+
+fn make_indent(depth: u32) -> str {
+  let out = ""
+  let d: u32 = 0
+  while d < depth {
+    out.push("  ")
+    d = d + 1
+  }
+  out
+}
+
+test "arena rolls up dir sizes, round-trips binary, and renders folded tree" {
   let arena = new_arena("/workspace")
   let src_id = push_node(mut arena, bseek.types.root_parent(), "src", 0, true, 0, 1700000000)
   let auth_id = push_node(mut arena, src_id, "auth", 0, true, 0, 1700000000)
-  let file_id = push_node(mut arena, auth_id, "jwt.blood", 1, false, 4096, 1700000050)
+  let f1 = push_node(mut arena, auth_id, "jwt.blood", 1, false, 4096, 1700000050)
+  let _f2 = push_node(mut arena, src_id, "main.blood", 1, false, 2048, 1700000060)
 
-  assert arena.nodes.len() == 3
-  assert arena.total_bytes == 4096
-  assert relative_path(arena, file_id) == "src/auth/jwt.blood"
+  rollup_dir_sizes(mut arena)
+  assert arena.nodes[auth_id.to_u64()].size_bytes == 4096
+  assert arena.nodes[src_id.to_u64()].size_bytes == 6144
+  assert relative_path(arena, f1) == "src/auth/jwt.blood"
+
+  let raw = encode_arena(arena)
+  match decode_arena(raw.view_of()) {
+    .Some(restored) => {
+      assert restored.nodes.len() == 4
+      assert restored.total_bytes == 6144
+      assert relative_path(restored, f1) == "src/auth/jwt.blood"
+    },
+    .None => assert false,
+  }
+
+  let tree = format_tree_toon(arena, 3, 10, 400)
+  assert bseek.store.toon.estimate_tokens(tree) <= 400
 }
