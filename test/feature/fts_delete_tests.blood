@@ -1,0 +1,45 @@
+/// Feature tests for contentless_delete=1 negotiation, fts_meta tracking, sub-identifier BM25, and symbol calls.
+namespace bseek.tests.feature.fts_delete
+
+test "reset_schema negotiates contentless_delete=1 or tombstone fallback and persists fts_meta" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let info = bseek.search.lexical.reset_schema()?
+    let enabled = bseek.search.lexical.is_native_delete_enabled()?
+    assert enabled == info.native_delete
+
+    let auto_info = bseek.search.lexical.init_schema_auto()?
+    assert auto_info.native_delete == info.native_delete
+  }
+}
+
+test "sub-identifier queries match snake_case symbols and delete_chunk_row matches negotiated mode" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    std.sys.write_text("repo/src/auth.blood", "namespace auth\n\npub fn verify_token(raw: str) -> bool {\n  check_len(raw)\n}\n")?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned("repo")?
+    bseek.scanner.prune.save_tier0_pruned("repo", scanned)?
+    let spans = bseek.search.lexical.index_workspace_lexical("repo", scanned.arena)?
+    assert spans.records.len() >= 2
+
+    // Without `tokenchars '_'`, both sub-identifiers ("token") and split phrases ("verify token") match verify_token.
+    let sub_hits = bseek.search.lexical.query_lexical("token", scanned.arena, scanned.bitmaps, spans, "blood", 5)?
+    assert sub_hits.len() >= 1
+    assert sub_hits[0].symbol == "verify_token"
+
+    let phrase_hits = bseek.search.lexical.query_lexical("verify token", scanned.arena, scanned.bitmaps, spans, "blood", 5)?
+    assert phrase_hits.len() >= 1
+    assert phrase_hits[0].symbol == "verify_token"
+
+    // bseek_symbol appends outgoing call targets for the matched function chunk.
+    let session = bseek.mcp.server.new_session("repo")
+    let sym_out = bseek.mcp.server.exec_bseek_symbol(session, "{\"symbol\":\"verify_token\"}")
+    assert !sym_out.is_error
+    assert sym_out.text.contains("# calls(c")
+    assert sym_out.text.contains("check_len")
+
+    let del_res = bseek.search.lexical.delete_chunk_row(1)?
+    let expected_native = bseek.search.lexical.is_native_delete_enabled()?
+    assert del_res.native_delete == expected_native
+  }
+}

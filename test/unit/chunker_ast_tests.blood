@@ -1,0 +1,108 @@
+/// Unit tests for multi-language structural chunking, scope qualification, and call extraction.
+namespace bseek.tests.unit.chunker_ast
+
+test "impl and impl Trait for Type qualify nested methods while top-level fn stays unqualified" {
+  let sample = "pub fn top_helper() -> u32 {\n  1\n}\n\nimpl Display for AuthService {\n  pub fn verify_token(x: str) -> bool {\n    x.len() > 4\n  }\n}\n\npub fn after_impl() -> u32 {\n  2\n}\n"
+  let chunks = bseek.extract.chunker.chunk_text(1, "auth.blood", sample, 60)
+
+  assert chunks.len() == 4
+  assert chunks[0].symbol == "top_helper"
+  assert chunks[1].symbol == "AuthService"
+  assert chunks[1].kind_id == 2
+  assert chunks[2].symbol == "AuthService.verify_token"
+  assert chunks[2].kind_id == 1
+  assert chunks[3].symbol == "after_impl"
+}
+
+test "go receivers, ts arrow functions, and export async functions are detected" {
+  let go_src = "func (s *HttpServer) HandleQuery(req string) {\n  return\n}\n"
+  let go_chunks = bseek.extract.chunker.chunk_text_for_ext(2, "server.go", 2, go_src, 60)
+  assert go_chunks.len() == 1
+  assert go_chunks[0].symbol == "HttpServer.HandleQuery"
+  assert go_chunks[0].kind_id == 1
+
+  let ts_src = "export async function loadIndex(root: string) {\n  return root\n}\n\nexport const parseRow = (line: string) => {\n  return line\n}\n"
+  let ts_chunks = bseek.extract.chunker.chunk_text_for_ext(3, "index.ts", 3, ts_src, 60)
+  assert ts_chunks.len() == 2
+  assert ts_chunks[0].symbol == "loadIndex"
+  assert ts_chunks[1].symbol == "parseRow"
+}
+
+test "python class scopes indented async def and leaves top-level def unqualified" {
+  let py_src = "class TokenStore:\n    async def verify_token(self, tok):\n        return len(tok) > 8\n\ndef standalone():\n    return 1\n"
+  let chunks = bseek.extract.chunker.chunk_text_for_ext(4, "store.py", 2, py_src, 60)
+
+  assert chunks.len() == 3
+  assert chunks[0].symbol == "TokenStore"
+  assert chunks[1].symbol == "TokenStore.verify_token"
+  assert chunks[2].symbol == "standalone"
+}
+
+test "markdown fenced code blocks suppress fake headings" {
+  let md = "# Guide\nIntro text.\n```bash\n# not a heading\necho hi\n```\n#### Deep Section\nBody.\n"
+  let chunks = bseek.extract.chunker.chunk_text_for_ext(5, "README.md", 4, md, 60)
+
+  assert chunks.len() == 2
+  assert chunks[0].symbol == "Guide"
+  assert chunks[1].symbol == "Deep Section"
+}
+
+test "sql ddl, toml sections, and block comments parse cleanly without false splits" {
+  let sql_src = "-- schema\nCREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(symbol, body);\n\nCREATE INDEX idx_main ON docs(id);\n"
+  let sql_chunks = bseek.extract.chunker.chunk_text_for_ext(6, "schema.sql", 5, sql_src, 60)
+  assert sql_chunks.len() == 2
+  assert sql_chunks[0].symbol == "chunks_fts"
+  assert sql_chunks[1].symbol == "idx_main"
+
+  let toml_src = "# config\n[package]\nname = \"bseek\"\n\n[[bin]]\nname = \"bseek\"\n"
+  let toml_chunks = bseek.extract.chunker.chunk_text_for_ext(7, "Cargo.toml", 5, toml_src, 60)
+  assert toml_chunks.len() == 2
+  assert toml_chunks[0].symbol == "package"
+  assert toml_chunks[1].symbol == "bin"
+
+  let c_src = "/* leading doc\nfn fake_in_comment() {}\n*/\nfn real_fn() {\n  return\n}\n"
+  let c_chunks = bseek.extract.chunker.chunk_text(8, "demo.blood", c_src, 60)
+  assert c_chunks.len() == 1
+  assert c_chunks[0].symbol == "real_fn"
+}
+
+test "extract_calls captures unique callees while skipping comments, strings, and keywords" {
+  let body = "pub fn handle_auth(tok: str) -> bool {\n  // fake_comment_call()\n  let msg = \"fake_string_call()\"\n  if verify_sig(tok) && check_expiry(tok) {\n    return verify_sig(msg)\n  }\n  false\n}\n"
+  let calls = bseek.extract.chunker.extract_calls(body)
+
+  assert calls.len() == 2
+  assert calls[0] == "verify_sig"
+  assert calls[1] == "check_expiry"
+}
+
+test "pkg/syntax keeps impl scope intact across nested quotes/braces in string interpolations and empty impls" {
+  let dollar = std.text.from_utf8_lossy(b"$")
+  let sample = "impl Marker for EmptyType {}\n\nimpl AuthService {\n  pub fn format_header(tok: str) -> str {\n    let badge = \"hdr="
+  sample.push(dollar)
+  sample.push("{wrap_tag(\"}\")}\"\n    check_token(badge)\n  }\n\n  pub fn second_method(x: str) -> bool {\n    x.len() > 0\n  }\n}\n\npub fn free_after() -> u32 {\n  9\n}\n")
+  let chunks = bseek.extract.chunker.chunk_text(9, "interp.blood", sample, 60)
+
+  assert chunks.len() == 5
+  assert chunks[0].symbol == "EmptyType"
+  assert chunks[1].symbol == "AuthService"
+  assert chunks[2].symbol == "AuthService.format_header"
+  assert chunks[3].symbol == "AuthService.second_method"
+  assert chunks[4].symbol == "free_after"
+
+  let calls = bseek.extract.chunker.extract_calls(chunks[2].body)
+  assert calls.len() == 2
+  assert calls[0] == "wrap_tag"
+  assert calls[1] == "check_token"
+}
+
+test "pkg/syntax extract_calls_for_file skips python comments and docstrings and multiline rust raw strings" {
+  let py_body = "def run_job(item):\n    # fake_py_comment()\n    \"\"\"\n    fake_py_doc_call()\n    \"\"\"\n    return execute_task(item)\n"
+  let py_calls = bseek.extract.chunker.extract_calls_for_file("worker.py", py_body)
+  assert py_calls.len() == 1
+  assert py_calls[0] == "execute_task"
+
+  let rs_src = "pub fn outer_fn() -> u32 {\n  let raw = r#\"\npub fn fake_inside_raw_str() {}\n\"#;\n  compute_real(1)\n}\n"
+  let rs_chunks = bseek.extract.chunker.chunk_text_for_ext(10, "lib.rs", 2, rs_src, 60)
+  assert rs_chunks.len() == 1
+  assert rs_chunks[0].symbol == "outer_fn"
+}

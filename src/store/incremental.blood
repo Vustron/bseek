@@ -54,6 +54,8 @@ pub struct SyncReport {
   pub dense_applied: u32,
   pub dropped_chunk_ids: Vec<u32>,
   pub embed_backend: str,
+  pub fts_mode: str,
+  pub fts_deleted: u32,
 }
 
 /// Open-addressing hash map from `path_hash: u64` to slot index `u64` for O(1) incremental diffing.
@@ -128,7 +130,9 @@ pub fn patch_workspace_in_db(
   pruned_files: u32,
   embed_backend: str,
 ) -> SyncReport needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
-  bseek.search.lexical.init_schema()?
+  let schema_info = bseek.search.lexical.init_schema_auto()?
+  let try_native_del = schema_info.native_delete
+  let fts_deleted: u32 = 0
 
   let prev_idx_map = new_hash_slot_map(prev_manifest.entries.len())
   let pi: u64 = 0
@@ -212,6 +216,14 @@ pub fn patch_workspace_in_db(
             sym_len: 0,
             kind_id: tombstone_kind(),
           }
+          if try_native_del {
+            let del_res = bseek.search.lexical.delete_chunk_row(old_cid.to_u32())?
+            if del_res.native_delete {
+              fts_deleted = fts_deleted + 1
+            } else {
+              try_native_del = false
+            }
+          }
           if old_cid < vectors.chunk_count.to_u64() {
             bseek.search.vector.zero_vector_at(mut vectors, old_cid)
           }
@@ -259,7 +271,11 @@ pub fn patch_workspace_in_db(
         }
         if read_ok {
           let text = std.text.from_utf8_lossy(buf.view_of())
-          let chunks = bseek.extract.chunker.chunk_text(file_id, name, text, 60)
+          let chunks = if node.ext_id == 1 {
+            bseek.extract.chunker.chunk_text(file_id, name, text, 60)
+          } else {
+            bseek.extract.chunker.chunk_text_for_ext(file_id, name, node.ext_id, text, 60)
+          }
           for ch in chunks {
             let chunk_id = bseek.store.span.push_chunk(mut spans, ch.span, ch.kind_id, ch.symbol)
             let _ = sql.exec(
@@ -297,6 +313,8 @@ pub fn patch_workspace_in_db(
     dense_applied: dense_stats.applied,
     dropped_chunk_ids: dropped_ids,
     embed_backend: embed_backend.clone(),
+    fts_mode: if try_native_del { "contentless_delete=1" } else { "tombstone" },
+    fts_deleted: fts_deleted,
   }
 }
 
@@ -351,6 +369,8 @@ pub fn sync_workspace(
                             dense_applied: 0,
                             dropped_chunk_ids: [],
                             embed_backend: backend,
+                            fts_mode: "cached",
+                            fts_deleted: 0,
                           }
                         }
                         if !should_compact(prev_stats.live, prev_stats.tombstones) {
@@ -395,6 +415,9 @@ pub fn sync_workspace(
   let spans = provide { sql.sqlite.Open(db_path, .{}) } {
     bseek.search.lexical.index_workspace_lexical(root, pruned.arena)?
   }
+  let fts_native = provide { sql.sqlite.Open(db_path, .{}) } {
+    bseek.search.lexical.is_native_delete_enabled()?
+  }
   let vecs = bseek.search.vector.build_vector_store(root, pruned.arena, spans)
   let dense_stats = bseek.search.embed.apply_dense_sidecar(root, pruned.arena, spans, mut vecs)
   bseek.search.vector.save_vectors(root, vecs)?
@@ -416,5 +439,7 @@ pub fn sync_workspace(
     dense_applied: dense_stats.applied,
     dropped_chunk_ids: [],
     embed_backend: backend,
+    fts_mode: if fts_native { "contentless_delete=1" } else { "tombstone" },
+    fts_deleted: 0,
   }
 }

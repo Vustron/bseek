@@ -8,7 +8,19 @@ pub struct Bm25Row {
   pub rank_score: f64,
 }
 
-/// Initializes the contentless FTS5 virtual table inside the currently provided `sql` connection.
+/// Row stored in `fts_meta` recording whether `contentless_delete=1` is active (`1`) or tombstone fallback (`0`).
+@derive(Copy, sql.Row)
+pub struct FtsMetaRow {
+  pub mode: i64,
+}
+
+/// Negotiated FTS5 schema capability status returned by `reset_schema()` and `init_schema_auto()`.
+pub struct SchemaInfo {
+  pub native_delete: bool,
+  pub detail: str,
+}
+
+/// Initializes the fallback contentless FTS5 virtual table (`content=''`, tombstone mode).
 pub fn init_schema() needs { sql.Db } fails { sql.Error } {
   let _ = sql.exec(
     "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(symbol, body, content='')",
@@ -16,10 +28,80 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
   )?
 }
 
-/// Drops and rebuilds the contentless FTS5 table for a clean Tier-1 re-index.
-pub fn reset_schema() needs { sql.Db } fails { sql.Error } {
-  let _ = sql.exec("DROP TABLE IF EXISTS chunks_fts", [])?
+/// Ensures `chunks_fts` and `fts_meta` exist without dropping existing rows (safe for incremental updates).
+pub fn init_schema_auto() -> SchemaInfo needs { sql.Db } fails { sql.Error } {
+  let _ = sql.exec(
+    "CREATE TABLE IF NOT EXISTS fts_meta (id INTEGER PRIMARY KEY, native_delete INTEGER NOT NULL)",
+    [],
+  )?
+  let rows: Vec<FtsMetaRow> = sql.query_as(
+    "SELECT native_delete AS mode FROM fts_meta WHERE id = 1",
+    [],
+  )?
+  if rows.len() > 0 && rows[0].mode == 1 {
+    let _ = sql.exec(bseek.mcp.tools.contentless_fts5_ddl(), [])?
+    return SchemaInfo { native_delete: true, detail: "contentless_delete=1" }
+  }
   init_schema()?
+  if rows.len() == 0 {
+    let _ = sql.exec("INSERT INTO fts_meta(id, native_delete) VALUES(1, 0)", [])?
+  }
+  SchemaInfo { native_delete: false, detail: "tombstone" }
+}
+
+/// Drops and rebuilds `chunks_fts`, preferring `contentless_delete=1` and falling back cleanly if unsupported.
+pub fn reset_schema() -> SchemaInfo needs { sql.Db } fails { sql.Error } {
+  let _ = sql.exec("DROP TABLE IF EXISTS chunks_fts", [])?
+  let _ = sql.exec(
+    "CREATE TABLE IF NOT EXISTS fts_meta (id INTEGER PRIMARY KEY, native_delete INTEGER NOT NULL)",
+    [],
+  )?
+  let _ = sql.exec("DELETE FROM fts_meta", [])?
+
+  let info = try {
+    let _ = sql.exec(bseek.mcp.tools.contentless_fts5_ddl(), [])?
+    SchemaInfo { native_delete: true, detail: "contentless_delete=1" }
+  } catch {
+    err => SchemaInfo { native_delete: false, detail: "tombstone (${err})" },
+  }
+  if !info.native_delete {
+    init_schema()?
+  }
+  let flag: i64 = if info.native_delete { 1 } else { 0 }
+  let _ = sql.exec("INSERT INTO fts_meta(id, native_delete) VALUES(1, ?)", [sql.int(flag)])?
+  info
+}
+
+/// Returns true if the current `lexical.sqlite` table was created with `contentless_delete=1`.
+pub fn is_native_delete_enabled() -> bool needs { sql.Db } fails { sql.Error } {
+  let _ = sql.exec(
+    "CREATE TABLE IF NOT EXISTS fts_meta (id INTEGER PRIMARY KEY, native_delete INTEGER NOT NULL)",
+    [],
+  )?
+  let rows: Vec<FtsMetaRow> = sql.query_as(
+    "SELECT native_delete AS mode FROM fts_meta WHERE id = 1",
+    [],
+  )?
+  if rows.len() == 0 {
+    return false
+  }
+  rows[0].mode == 1
+}
+
+/// Deletes `chunk_id` directly from `chunks_fts` when `contentless_delete=1` is active; falls back safely otherwise.
+pub fn delete_chunk_row(chunk_id: u32) -> SchemaInfo needs { sql.Db } fails { sql.Error } {
+  if !is_native_delete_enabled()? {
+    return SchemaInfo { native_delete: false, detail: "tombstone" }
+  }
+  try {
+    let _ = sql.exec(
+      "DELETE FROM chunks_fts WHERE rowid = ?",
+      [sql.int((chunk_id + 1).to_i64())],
+    )?
+    SchemaInfo { native_delete: true, detail: "deleted" }
+  } catch {
+    err => SchemaInfo { native_delete: false, detail: "delete_unsupported (${err})" },
+  }
 }
 
 /// Sanitizes raw user/LLM query text into a safe FTS5 MATCH query with prefix matching (`term*`).
@@ -97,7 +179,7 @@ pub fn index_workspace_lexical(
   root: str,
   arena: bseek.store.arena.FileArena,
 ) -> bseek.store.span.SpanStore needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
-  reset_schema()?
+  let _schema = reset_schema()?
   let store = bseek.store.span.new_span_store()
   let ignore_rules = bseek.store.manifest.load_gitignore_rules(root)
 
@@ -130,7 +212,11 @@ pub fn index_workspace_lexical(
 
       if ok {
         let text = std.text.from_utf8_lossy(buf.view_of())
-        let chunks = bseek.extract.chunker.chunk_text(file_id, name, text, 60)
+        let chunks = if node.ext_id == 1 {
+          bseek.extract.chunker.chunk_text(file_id, name, text, 60)
+        } else {
+          bseek.extract.chunker.chunk_text_for_ext(file_id, name, node.ext_id, text, 60)
+        }
         for ch in chunks {
           let chunk_id = bseek.store.span.push_chunk(mut store, ch.span, ch.kind_id, ch.symbol)
           let _ = sql.exec(

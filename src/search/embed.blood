@@ -25,6 +25,42 @@ pub struct DenseApplyStats {
   pub skipped: u32,
 }
 
+/// Result of a single in-binary HTTP embedding POST via `pkg/http`.
+pub struct EmbedFetchResult {
+  pub ok: bool,
+  pub vec_i8: Vec<i64>,
+  pub raw_dims: u32,
+  pub error: str,
+}
+
+/// Summary returned after embedding live workspace chunks over HTTP into `.bseek/vectors.i8`.
+pub struct EmbedRunReport {
+  pub embedded: u32,
+  pub failed: u32,
+  pub skipped: u32,
+  pub raw_dims: u32,
+  pub circuit_tripped: bool,
+  pub first_error: str,
+}
+
+/// Consecutive HTTP failures allowed on cold start (`embedded == 0`) before opening the circuit breaker.
+pub fn cold_fail_fast_threshold() -> u32 {
+  2
+}
+
+/// Consecutive HTTP failures allowed mid-batch (`embedded > 0`) before opening the circuit breaker.
+pub fn mid_run_fail_threshold() -> u32 {
+  5
+}
+
+/// Returns true when consecutive HTTP failures reach the cold-start (2) or mid-batch (5) circuit-breaker limit.
+pub fn should_trip_circuit(embedded: u32, consecutive_failures: u32) -> bool {
+  if embedded == 0 {
+    return consecutive_failures >= cold_fail_fast_threshold()
+  }
+  consecutive_failures >= mid_run_fail_threshold()
+}
+
 /// Default local embedding config (zero-GPU built-in 512-dim Int8 with concept bridge).
 pub fn default_config() -> EmbedConfig {
   EmbedConfig {
@@ -405,7 +441,19 @@ pub fn load_dense_sidecar(root: str) -> Vec<DenseSidecarEntry> needs { std.sys.F
     if at_end || text.byte(i) == 10 {
       let line = text[start..i].trim()
       if line.len() > 2 {
-        match parse_embedding_response_json(line) {
+        let batch = parse_embedding_batch_json(line)
+        let parsed_vec: Option<Vec<i64>> = if batch.len() > 0 {
+          let first_copy: Vec<i64> = []
+          let bi: u64 = 0
+          while bi < batch[0].len() {
+            first_copy.push(batch[0][bi])
+            bi = bi + 1
+          }
+          .Some(first_copy)
+        } else {
+          .None
+        }
+        match parsed_vec {
           .Some(raw_vec) => {
             let q = quantize_dense_to_i8(raw_vec)
             let cid_opt = bseek.mcp.jsonrpc.get_u32_field(line, "chunk_id")
@@ -453,8 +501,11 @@ pub fn apply_dense_sidecar(
   let skipped: u32 = 0
   for entry in entries {
     let target_cid: Option<u32> = if entry.has_chunk_id {
-      if entry.chunk_id.to_u64() < spans.records.len() && entry.chunk_id < vectors.chunk_count {
+      let in_bounds = entry.chunk_id.to_u64() < spans.records.len() && entry.chunk_id < vectors.chunk_count
+      if in_bounds && spans.records[entry.chunk_id.to_u64()].kind_id != 65535 {
         .Some(entry.chunk_id)
+      } else if entry.rel_path.len() > 0 {
+        find_chunk_by_path_symbol(arena, spans, entry.rel_path, entry.symbol)
       } else {
         .None
       }
@@ -511,12 +562,396 @@ fn find_chunk_by_path_symbol(
   .None
 }
 
-/// Returns active backend label ("dense-sidecar(...)" when `.bseek/dense.jsonl` exists, else cfg.backend).
-pub fn active_backend_label(root: str, cfg: EmbedConfig) -> str needs { std.sys.Fs } {
+/// Returns true when `.bseek/dense.jsonl` exists so query-time HTTP embedding matches the index space.
+pub fn has_dense_vectors(root: str) -> bool needs { std.sys.Fs } {
   let sidecar = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "dense.jsonl")
-  let has_sidecar = std.sys.Fs.exists(sidecar) ?? false
-  if has_sidecar {
+  std.sys.Fs.exists(sidecar) ?? false
+}
+
+/// Returns active backend label ("dense-http(...)" when `.bseek/dense.jsonl` exists, else cfg.backend).
+pub fn active_backend_label(root: str, cfg: EmbedConfig) -> str needs { std.sys.Fs } {
+  if has_dense_vectors(root) {
     return "dense-sidecar(${cfg.model})"
   }
   "${cfg.backend}+concepts"
+}
+
+/// Returns true if `endpoint` starts with `http://` or `https://` and includes a host segment.
+pub fn validate_endpoint(endpoint: str) -> bool {
+  let rest = if endpoint.starts_with("http://") {
+    endpoint[7..endpoint.len()].clone()
+  } else if endpoint.starts_with("https://") {
+    endpoint[8..endpoint.len()].clone()
+  } else {
+    return false
+  }
+  if rest.len() == 0 {
+    return false
+  }
+  let first = rest.byte(0)
+  first != 47 && first != 32 && first != 58
+}
+
+/// Parses every balanced `{...}` object in a JSON array string.
+fn split_objects_in_array(arr_json: str) -> Vec<str> {
+  let out: Vec<str> = []
+  let len = arr_json.len()
+  let i: u64 = 0
+  let depth: u32 = 0
+  let obj_start: u64 = 0
+  let in_str = false
+  let esc = false
+
+  while i < len {
+    let b = arr_json.byte(i)
+    if in_str {
+      if esc {
+        esc = false
+      } else if b == 92 {
+        esc = true
+      } else if b == 34 {
+        in_str = false
+      }
+    } else if b == 34 {
+      in_str = true
+    } else if b == 123 {
+      if depth == 0 {
+        obj_start = i
+      }
+      depth = depth + 1
+    } else if b == 125 && depth > 0 {
+      depth = depth - 1
+      if depth == 0 {
+        out.push(arr_json[obj_start..(i + 1)].clone())
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// Parses either a batched OpenAI response (`{"data":[{"embedding":[...]}, ...]}`)
+/// or a single Ollama response (`{"embedding":[...]}`) into signed micro-unit vectors.
+pub fn parse_embedding_batch_json(json: str) -> Vec<Vec<i64>> {
+  let out: Vec<Vec<i64>> = []
+  match bseek.mcp.jsonrpc.get_raw_field(json, "data") {
+    .Some(data_arr) => {
+      let objs = split_objects_in_array(data_arr)
+      for obj in objs {
+        match bseek.mcp.jsonrpc.get_raw_field(obj, "embedding") {
+          .Some(arr) => {
+            match parse_number_array(arr) {
+              .Some(vec) => out.push(vec),
+              .None => {},
+            }
+          },
+          .None => {},
+        }
+      }
+      return out
+    },
+    .None => {},
+  }
+  match parse_embedding_response_json(json) {
+    .Some(vec) => out.push(vec),
+    .None => {},
+  }
+  out
+}
+
+/// Resolves an optional Bearer API key from `BSEEK_EMBED_KEY` or `OPENAI_API_KEY`.
+pub fn resolve_api_key() -> str needs { std.sys.Env } {
+  match std.sys.Env.var_non_empty("BSEEK_EMBED_KEY") {
+    .Some(k) => return k,
+    .None => {},
+  }
+  match std.sys.Env.var_non_empty("OPENAI_API_KEY") {
+    .Some(k) => k,
+    .None => "",
+  }
+}
+
+/// Sends one JSON POST embedding request directly in-binary via `pkg/http` and quantizes to 512 Int8 lanes.
+pub fn fetch_embedding_http(
+  cfg: EmbedConfig,
+  text: str,
+) -> EmbedFetchResult needs { http.Client } {
+  if !validate_endpoint(cfg.endpoint) {
+    return EmbedFetchResult {
+      ok: false,
+      vec_i8: [],
+      raw_dims: 0,
+      error: "invalid endpoint '${cfg.endpoint}'",
+    }
+  }
+
+  let req_json = build_embedding_request_json(cfg, text)
+  let req0 = http.ClientRequest.post(cfg.endpoint)
+  let req = http.ClientRequest.with_json_body(move req0, req_json)
+
+  let body_text = try {
+    let resp0 = http.Client.execute(req)?
+    let resp = http.ClientResponse.filter_status_ok(move resp0)?
+    http.ClientResponse.text(resp)?
+  } catch {
+    err => {
+      let msg = http.ClientError.describe(err)
+      return EmbedFetchResult {
+        ok: false,
+        vec_i8: [],
+        raw_dims: 0,
+        error: msg,
+      }
+    },
+  }
+
+  let batch = parse_embedding_batch_json(body_text)
+  if batch.len() == 0 {
+    return EmbedFetchResult {
+      ok: false,
+      vec_i8: [],
+      raw_dims: 0,
+      error: "response JSON contained no 'embedding' array",
+    }
+  }
+
+  let raw_vec: Vec<i64> = []
+  let bi: u64 = 0
+  while bi < batch[0].len() {
+    raw_vec.push(batch[0][bi])
+    bi = bi + 1
+  }
+  let dims = raw_vec.len().to_u32()
+  let q_vec = quantize_dense_to_i8(raw_vec)
+  EmbedFetchResult {
+    ok: true,
+    vec_i8: q_vec,
+    raw_dims: dims,
+    error: "",
+  }
+}
+
+fn format_i8_array_json(vec_i8: Vec<i64>) -> str {
+  let out = "["
+  let i: u64 = 0
+  while i < vec_i8.len() {
+    if i > 0 {
+      out.push(",")
+    }
+    let lane = vec_i8[i]
+    out.push("${lane}")
+    i = i + 1
+  }
+  out.push("]")
+  out
+}
+
+fn contains_u32(xs: Vec<u32>, target: u32) -> bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+/// Retains prior `.bseek/dense.jsonl` lines for live chunks that were not overwritten in a partial or circuit-broken run.
+fn merge_existing_sidecar_lines(
+  dense_path: str,
+  spans: bseek.store.span.SpanStore,
+  embedded_cids: Vec<u32>,
+  fresh_lines: str,
+) -> str needs { std.sys.Fs } {
+  let exists = std.sys.Fs.exists(dense_path) ?? false
+  if !exists {
+    return fresh_lines.clone()
+  }
+  let buf = std.bytes.Bytes.new()
+  let ok = try {
+    std.sys.Fs.read_into(dense_path, mut buf)?
+    true
+  } catch {
+    std.sys.IoError { .. } => false,
+  }
+  if !ok {
+    return fresh_lines.clone()
+  }
+
+  let kept = ""
+  let prev_text = std.text.from_utf8_lossy(buf.view_of())
+  let len = prev_text.len()
+  let start: u64 = 0
+  let i: u64 = 0
+  while i <= len {
+    let at_end = i == len
+    if at_end || prev_text.byte(i) == 10 {
+      let line = prev_text[start..i].trim()
+      if line.len() > 2 {
+        let keep_line = match bseek.mcp.jsonrpc.get_u32_field(line, "chunk_id") {
+          .Some(old_cid) => {
+            let valid_live = old_cid.to_u64() < spans.records.len()
+              && !bseek.store.incremental.is_tombstone(spans.records[old_cid.to_u64()])
+            valid_live && !contains_u32(embedded_cids, old_cid)
+          },
+          .None => true,
+        }
+        if keep_line {
+          kept.push(line)
+          kept.push("\n")
+        }
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  kept.push(fresh_lines)
+  kept
+}
+
+/// Embeds live workspace chunks directly in-binary via `http.Client`, persisting `.bseek/vectors.i8` and `.bseek/dense.jsonl`.
+/// Trips an offline fail-fast circuit breaker after 2 consecutive cold-start failures (or 5 mid-batch failures).
+pub fn embed_workspace_http(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  spans: bseek.store.span.SpanStore,
+  mut vectors: bseek.search.vector.VectorStore,
+  cfg: EmbedConfig,
+  max_chunks: u32,
+) -> EmbedRunReport needs { std.sys.Fs, http.Client } fails { std.sys.IoError } {
+  if !validate_endpoint(cfg.endpoint) {
+    return EmbedRunReport {
+      embedded: 0,
+      failed: 1,
+      skipped: 0,
+      raw_dims: 0,
+      circuit_tripped: false,
+      first_error: "invalid endpoint '${cfg.endpoint}'",
+    }
+  }
+
+  let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
+  std.sys.Fs.make_dir_all(idx_dir)?
+
+  let sidecar_out = ""
+  let embedded_cids: Vec<u32> = []
+  let embedded: u32 = 0
+  let failed: u32 = 0
+  let skipped: u32 = 0
+  let circuit_skipped: u32 = 0
+  let consecutive_failures: u32 = 0
+  let circuit_tripped = false
+  let detected_dims: u32 = 0
+  let first_error = ""
+
+  let cached_fid: u32 = bseek.types.root_parent()
+  let cached_buf = std.bytes.Bytes.new()
+  let cached_ok = false
+
+  let cid: u64 = 0
+  while cid < spans.records.len() {
+    if max_chunks > 0 && (embedded + failed + circuit_skipped) >= max_chunks {
+      break
+    }
+    let rec = spans.records[cid]
+    if bseek.store.incremental.is_tombstone(rec) || cid >= vectors.chunk_count.to_u64() {
+      skipped = skipped + 1
+      cid = cid + 1
+      continue
+    }
+
+    if circuit_tripped || should_trip_circuit(embedded, consecutive_failures) {
+      circuit_tripped = true
+      skipped = skipped + 1
+      circuit_skipped = circuit_skipped + 1
+      cid = cid + 1
+      continue
+    }
+
+    let fid = rec.span.file_id
+    let rel = bseek.store.arena.relative_path(arena, fid)
+    if fid != cached_fid {
+      cached_fid = fid
+      cached_buf = std.bytes.Bytes.new()
+      let full = bseek.scanner.walk.join_path(root, rel)
+      cached_ok = try {
+        std.sys.Fs.read_into(full, mut cached_buf)?
+        true
+      } catch {
+        std.sys.IoError { .. } => false,
+      }
+    }
+
+    let sym = bseek.store.span.chunk_symbol(spans, cid.to_u32())
+    let snippet = if cached_ok {
+      let raw = cached_buf.view_of()
+      let s = rec.span.start_byte.to_u64()
+      let raw_end = rec.span.end_byte.to_u64()
+      let capped_end = if raw_end > (s + 2000) { s + 2000 } else { raw_end }
+      let e = if capped_end <= raw.len() { capped_end } else { raw.len() }
+      if s < e { std.text.from_utf8_lossy(raw[s..e]) } else { "" }
+    } else {
+      ""
+    }
+
+    let prompt = if snippet.len() > 0 { "${sym}\n${snippet}" } else { sym.clone() }
+    let res = fetch_embedding_http(cfg, prompt)
+
+    if res.ok {
+      consecutive_failures = 0
+      if detected_dims == 0 {
+        detected_dims = res.raw_dims
+      }
+      let arr_json = format_i8_array_json(res.vec_i8)
+      let rel_j = bseek.mcp.jsonrpc.json_string(rel)
+      let sym_j = bseek.mcp.jsonrpc.json_string(sym)
+      sidecar_out.push("{\"chunk_id\":${cid},\"path\":${rel_j},\"symbol\":${sym_j},\"embedding\":${arr_json}}\n")
+      bseek.search.vector.set_vector_at(mut vectors, cid, res.vec_i8)
+      embedded_cids.push(cid.to_u32())
+      embedded = embedded + 1
+    } else {
+      if first_error.len() == 0 {
+        first_error = res.error
+      }
+      failed = failed + 1
+      consecutive_failures = consecutive_failures + 1
+    }
+    cid = cid + 1
+  }
+
+  if embedded > 0 {
+    let dense_path = bseek.scanner.walk.join_path(idx_dir, "dense.jsonl")
+    let merged = merge_existing_sidecar_lines(dense_path, spans, embedded_cids, sidecar_out)
+    std.sys.write_text(dense_path, merged)?
+    bseek.search.vector.save_vectors(root, vectors)?
+  }
+
+  EmbedRunReport {
+    embedded: embedded,
+    failed: failed,
+    skipped: skipped,
+    raw_dims: detected_dims,
+    circuit_tripped: circuit_tripped,
+    first_error: first_error,
+  }
+}
+
+/// Loads `.bseek/` artifacts, applies `.bseek/dense.jsonl` overrides, and persists `.bseek/vectors.i8`.
+pub fn apply_sidecar_to_disk(root: str) -> DenseApplyStats needs { std.sys.Fs } fails { std.sys.IoError } {
+  let arena = match bseek.scanner.walk.load_arena(root) {
+    .Some(a) => a,
+    .None => return DenseApplyStats { applied: 0, skipped: 0 },
+  }
+  let spans = match bseek.store.span.load_spans(root) {
+    .Some(s) => s,
+    .None => return DenseApplyStats { applied: 0, skipped: 0 },
+  }
+  let vectors = match bseek.search.vector.load_vectors(root) {
+    .Some(v) => v,
+    .None => return DenseApplyStats { applied: 0, skipped: 0 },
+  }
+  let stats = apply_dense_sidecar(root, arena, spans, mut vectors)
+  if stats.applied > 0 {
+    bseek.search.vector.save_vectors(root, vectors)?
+  }
+  stats
 }

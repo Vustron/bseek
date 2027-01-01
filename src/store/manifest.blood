@@ -66,6 +66,9 @@ pub fn mix_u64(acc: u64, val: u64) -> u64 {
 
 /// Builds a `WorkspaceManifest` from a Tier-0 `FileArena` (order-independent root digest via XOR+sum).
 pub fn from_arena(arena: bseek.store.arena.FileArena) -> WorkspaceManifest {
+  if arena.nodes.len() == 0 {
+    return new_manifest()
+  }
   let entries: Vec<FileFingerprint> = []
   let xor_acc: u64 = 0
   let sum_acc: u64 = 0

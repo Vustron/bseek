@@ -493,9 +493,9 @@ fn score_chunk_i8(q_vec: Vec<i64>, q_norm_sq: u64, store: VectorStore, cid: u64)
   if millis > 1000 { 1000 } else { millis }
 }
 
-/// Executes pure Int8 semantic vector search pre-filtered by `ExtBitmaps`.
-pub fn query_semantic(
-  raw_query: str,
+/// Executes pure Int8 semantic vector search using an explicit 512-dim signed Int8 query vector.
+pub fn query_semantic_with_vec(
+  q_vec: Vec<i64>,
   arena: bseek.store.arena.FileArena,
   bitmaps: bseek.store.bitmap.ExtBitmaps,
   spans: bseek.store.span.SpanStore,
@@ -503,12 +503,10 @@ pub fn query_semantic(
   ext_filter: str,
   limit: u32,
 ) -> Vec<bseek.types.SearchHit> {
-  let trimmed = raw_query.trim().clone()
-  if trimmed.len() == 0 || vectors.chunk_count == 0 {
+  if q_vec.len() < vector_dims() || vectors.chunk_count == 0 {
     return []
   }
 
-  let q_vec = embed_signed_i8(trimmed, trimmed)
   let q_norm_sq: u64 = 0
   for v in q_vec {
     q_norm_sq = q_norm_sq + (v * v).to_u64()
@@ -574,6 +572,24 @@ pub fn query_semantic(
   hits
 }
 
+/// Executes pure Int8 semantic vector search pre-filtered by `ExtBitmaps`.
+pub fn query_semantic(
+  raw_query: str,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans: bseek.store.span.SpanStore,
+  vectors: VectorStore,
+  ext_filter: str,
+  limit: u32,
+) -> Vec<bseek.types.SearchHit> {
+  let trimmed = raw_query.trim().clone()
+  if trimmed.len() == 0 || vectors.chunk_count == 0 {
+    return []
+  }
+  let q_vec = embed_signed_i8(trimmed, trimmed)
+  query_semantic_with_vec(q_vec, arena, bitmaps, spans, vectors, ext_filter, limit)
+}
+
 fn insert_top_k(
   mut ids: Vec<u32>,
   mut scores: Vec<u32>,
@@ -609,9 +625,29 @@ fn insert_top_k(
   }
 }
 
-/// Runs unified retrieval: "lex" (BM25 only), "sem" (Int8 vectors only), or "hybrid" (RRF fusion).
-pub fn query_hybrid(
+fn run_semantic_branch(
   raw_query: str,
+  q_vec_opt: Option<Vec<i64>>,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans: bseek.store.span.SpanStore,
+  vectors: Option<VectorStore>,
+  ext_filter: str,
+  limit: u32,
+) -> Vec<bseek.types.SearchHit> {
+  match vectors {
+    .Some(vs) => match q_vec_opt {
+      .Some(qv) => query_semantic_with_vec(qv, arena, bitmaps, spans, vs, ext_filter, limit),
+      .None => query_semantic(raw_query, arena, bitmaps, spans, vs, ext_filter, limit),
+    },
+    .None => [],
+  }
+}
+
+/// Runs unified retrieval with an optional pre-fetched dense query vector (from `pkg/http`).
+pub fn query_hybrid_with_vec(
+  raw_query: str,
+  q_vec_opt: Option<Vec<i64>>,
   mode: str,
   arena: bseek.store.arena.FileArena,
   bitmaps: bseek.store.bitmap.ExtBitmaps,
@@ -625,19 +661,13 @@ pub fn query_hybrid(
   }
 
   if mode == "sem" {
-    return match vectors {
-      .Some(vs) => query_semantic(raw_query, arena, bitmaps, spans, vs, ext_filter, limit),
-      .None => [],
-    }
+    return run_semantic_branch(raw_query, q_vec_opt, arena, bitmaps, spans, vectors, ext_filter, limit)
   }
 
   // Default "hybrid": fuse lexical BM25 + Int8 semantic rankings via Reciprocal Rank Fusion (k = 60).
   let pool_limit = limit * 2
   let lex_hits = bseek.search.lexical.query_lexical(raw_query, arena, bitmaps, spans, ext_filter, pool_limit)?
-  let sem_hits = match vectors {
-    .Some(vs) => query_semantic(raw_query, arena, bitmaps, spans, vs, ext_filter, pool_limit),
-    .None => [],
-  }
+  let sem_hits = run_semantic_branch(raw_query, q_vec_opt, arena, bitmaps, spans, vectors, ext_filter, pool_limit)
 
   if sem_hits.len() == 0 {
     return truncate_hits(lex_hits, limit)
@@ -687,6 +717,21 @@ pub fn query_hybrid(
     })
   }
   out
+}
+
+/// Runs unified retrieval: "lex" (BM25 only), "sem" (Int8 vectors only), or "hybrid" (RRF fusion).
+pub fn query_hybrid(
+  raw_query: str,
+  mode: str,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans: bseek.store.span.SpanStore,
+  vectors: Option<VectorStore>,
+  ext_filter: str,
+  limit: u32,
+) -> Vec<bseek.types.SearchHit> needs { sql.Db } fails { sql.Error } {
+  let no_vec: Option<Vec<i64>> = .None
+  query_hybrid_with_vec(raw_query, no_vec, mode, arena, bitmaps, spans, vectors, ext_filter, limit)?
 }
 
 fn lookup_rrf_score(cid: u32, lex_ids: Vec<u32>, sem_ids: Vec<u32>) -> u32 {

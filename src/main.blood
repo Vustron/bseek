@@ -1,9 +1,9 @@
 namespace bseek
 
-/// CLI entrypoint for bseek: scan, tree, hybrid query, span fetch, and MCP server.
+/// CLI entrypoint for bseek: scan, tree, hybrid query, span fetch, in-binary HTTP embed, and MCP server.
 @derive(cli.Command)
 pub struct CliArgs {
-  @cli.Command(short: "m", help: "Mode: scan | tree | q | span | mcp", default: "tree")
+  @cli.Command(short: "m", help: "Mode: scan | rescan | tree | q | span | embed | embed-run | embed-apply | bench | mcp", default: "tree")
   mode: str,
 
   @cli.Command(short: "p", help: "Target workspace or drive path", default: ".")
@@ -24,7 +24,7 @@ pub struct CliArgs {
   @cli.Command(short: "t", help: "Max token budget for TOON output", default: "650")
   max_tokens: u32,
 
-  @cli.Command(positional: true, help: "Search query terms or chunk handles (e.g. c0 c4)")
+  @cli.Command(positional: true, help: "Search query terms, chunk handles (c0 c4), or optional embed-run limit")
   terms: Vec<str>,
 }
 
@@ -39,12 +39,217 @@ fn join_terms(terms: Vec<str>) -> str {
   out
 }
 
-pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+/// Embeds `query_text` in-binary via `http.Client` when `.bseek/dense.jsonl` is active; returns `.None` if offline.
+fn try_embed_query_live(
+  root: str,
+  query_text: str,
+) -> Option<Vec<i64>> needs { std.sys.Fs, http.Client } {
+  if !bseek.search.embed.has_dense_vectors(root) {
+    return .None
+  }
+  let cfg = bseek.search.embed.load_embed_config(root)
+  if !bseek.search.embed.validate_endpoint(cfg.endpoint) {
+    return .None
+  }
+
+  let res = bseek.search.embed.fetch_embedding_http(cfg, query_text)
+  if res.ok {
+    .Some(res.vec_i8)
+  } else {
+    .None
+  }
+}
+
+/// Runs in-binary batch HTTP embedding across live chunks using the provided `http.Client` service.
+fn run_embed_batch_live(
+  root: str,
+  max_chunks: u32,
+) -> bseek.search.embed.EmbedRunReport needs {
+  std.sys.Fs,
+  std.sys.Clock,
+  std.sys.Random,
+  http.Client,
+} fails { std.sys.IoError, sql.Error } {
+  let cfg = bseek.search.embed.load_embed_config(root)
+  let cfg_path = bseek.scanner.walk.join_path(
+    bseek.scanner.walk.join_path(root, ".bseek"),
+    "embed.json",
+  )
+  let has_cfg = std.sys.Fs.exists(cfg_path) ?? false
+  if !has_cfg {
+    bseek.search.embed.save_embed_config(root, cfg)?
+  }
+  if !bseek.search.embed.validate_endpoint(cfg.endpoint) {
+    return bseek.search.embed.EmbedRunReport {
+      embedded: 0,
+      failed: 1,
+      skipped: 0,
+      raw_dims: 0,
+      circuit_tripped: false,
+      first_error: "invalid endpoint '${cfg.endpoint}' in .bseek/embed.json",
+    }
+  }
+
+  let has_index = match bseek.scanner.walk.load_arena(root) {
+    .Some(_) => match bseek.store.span.load_spans(root) {
+      .Some(_) => match bseek.search.vector.load_vectors(root) {
+        .Some(_) => true,
+        .None => false,
+      },
+      .None => false,
+    },
+    .None => false,
+  }
+  if !has_index {
+    let _sync = bseek.store.incremental.sync_workspace(root, false)?
+  }
+
+  let arena = match bseek.scanner.walk.load_arena(root) {
+    .Some(a) => a,
+    .None => return bseek.search.embed.EmbedRunReport {
+      embedded: 0,
+      failed: 1,
+      skipped: 0,
+      raw_dims: 0,
+      circuit_tripped: false,
+      first_error: "missing .bseek/meta.bin after sync",
+    },
+  }
+  let spans = match bseek.store.span.load_spans(root) {
+    .Some(s) => s,
+    .None => return bseek.search.embed.EmbedRunReport {
+      embedded: 0,
+      failed: 1,
+      skipped: 0,
+      raw_dims: 0,
+      circuit_tripped: false,
+      first_error: "missing .bseek/chunks.bin after sync",
+    },
+  }
+  let vectors = match bseek.search.vector.load_vectors(root) {
+    .Some(v) => v,
+    .None => return bseek.search.embed.EmbedRunReport {
+      embedded: 0,
+      failed: 1,
+      skipped: 0,
+      raw_dims: 0,
+      circuit_tripped: false,
+      first_error: "missing .bseek/vectors.i8 after sync",
+    },
+  }
+
+  bseek.search.embed.embed_workspace_http(root, arena, spans, mut vectors, cfg, max_chunks)?
+}
+
+fn run_query_cmd(
+  args: CliArgs,
+  dense_qvec: Option<Vec<i64>>,
+) needs {
+  std.sys.Stdio,
+  std.sys.Fs,
+  std.sys.Clock,
+  std.sys.Random,
+} fails { std.sys.IoError, sql.Error } {
+  let query_text = join_terms(args.terms)
+  if query_text.len() == 0 {
+    std.sys.Stdio.write_out("usage: bseek -m q [-p path] [-e ext] [-k hybrid|lex|sem] <query>\n")?
+    return
+  }
+
+  let arena = match bseek.scanner.walk.load_arena(args.path) {
+    .Some(a) => a,
+    .None => {
+      std.sys.Stdio.write_out("no .bseek/meta.bin found — run `bseek -m scan -p ${args.path}` first\n")?
+      return
+    },
+  }
+  let bitmaps = match bseek.scanner.walk.load_bitmaps(args.path) {
+    .Some(b) => b,
+    .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
+  }
+  let spans = match bseek.store.span.load_spans(args.path) {
+    .Some(s) => s,
+    .None => {
+      std.sys.Stdio.write_out("no .bseek/chunks.bin found — run `bseek -m scan -p ${args.path}` first\n")?
+      return
+    },
+  }
+
   let db_path = bseek.scanner.walk.join_path(
     bseek.scanner.walk.join_path(args.path, ".bseek"),
     "lexical.sqlite",
   )
+  let vectors = bseek.search.vector.load_vectors(args.path)
 
+  let hits = provide { sql.sqlite.Open(db_path, .{}) } {
+    bseek.search.vector.query_hybrid_with_vec(query_text, dense_qvec, args.kind, arena, bitmaps, spans, vectors, args.ext, args.top)?
+  }
+  let toon = bseek.store.toon.format_hits_toon(args.path, hits, [], args.max_tokens)
+  std.sys.Stdio.write_out(toon)?
+}
+
+/// Executes CLI modes that use `http.Client` (`embed-run` and dense-vector `q`), wired from `main` or tests.
+pub fn run_http_mode(
+  args: CliArgs,
+) needs {
+  std.sys.Stdio,
+  std.sys.Fs,
+  std.sys.Clock,
+  std.sys.Random,
+  http.Client,
+} fails { std.sys.IoError, sql.Error } {
+  if args.mode == "embed-run" {
+    let max_chunks: u32 = if args.terms.len() > 0 {
+      match bseek.store.span.parse_chunk_handle(args.terms[0]) {
+        .Some(n) => n,
+        .None => 0,
+      }
+    } else {
+      0
+    }
+    let report = run_embed_batch_live(args.path, max_chunks)?
+    let cfg = bseek.search.embed.load_embed_config(args.path)
+    let backend = bseek.search.embed.active_backend_label(args.path, cfg)
+    if report.embedded > 0 {
+      let cb_note = if report.circuit_tripped {
+        ", circuit=OPEN (${report.first_error})"
+      } else {
+        ""
+      }
+      std.sys.Stdio.write_out(
+        "embedded ${report.embedded} chunks (failed=${report.failed}, skipped=${report.skipped}, model_dims=${report.raw_dims}->${cfg.target_dims}${cb_note}) via ${cfg.endpoint} [${backend}]\n"
+      )?
+    } else {
+      let cb_note = if report.circuit_tripped {
+        " [circuit-breaker tripped after ${report.failed} consecutive failures]"
+      } else {
+        ""
+      }
+      std.sys.Stdio.write_out(
+        "embed-run: 0 chunks embedded (failed=${report.failed}, skipped=${report.skipped})${cb_note} via ${cfg.endpoint}: ${report.first_error}\n"
+      )?
+    }
+    return
+  }
+
+  let query_text = join_terms(args.terms)
+  let dense_qvec: Option<Vec<i64>> = if query_text.trim().len() > 0 {
+    try_embed_query_live(args.path, query_text)
+  } else {
+    .None
+  }
+  run_query_cmd(args, dense_qvec)?
+}
+
+pub fn run(
+  args: CliArgs,
+) needs {
+  std.sys.Env,
+  std.sys.Stdio,
+  std.sys.Fs,
+  std.sys.Clock,
+  std.sys.Random,
+} fails { std.sys.IoError, sql.Error } {
   match args.mode {
     "scan" | "rescan" => {
       let force_rebuild = args.mode == "rescan"
@@ -55,11 +260,11 @@ pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.
       )
       if report.mode == "clean" {
         std.sys.Stdio.write_out(
-          "up to date ${args.path}: ${report.total_nodes} nodes (${total_fmt}, pruned=${report.pruned_files}), ${report.live_chunks} live/${report.tombstones} tombstones [${report.embed_backend}]\n"
+          "up to date ${args.path}: ${report.total_nodes} nodes (${total_fmt}, pruned=${report.pruned_files}), ${report.live_chunks} live/${report.tombstones} tombstones [fts=${report.fts_mode}, ${report.embed_backend}]\n"
         )?
       } else {
         std.sys.Stdio.write_out(
-          "${report.mode} ${args.path}: ${report.total_nodes} nodes (${total_fmt}, pruned=${report.pruned_files}), ${report.live_chunks} live/${report.tombstones} tombstones, reindexed=${report.reindexed_chunks}, dense=${report.dense_applied}, ${vec_kb} [${report.embed_backend}] (+${report.added} ~${report.modified} -${report.deleted})\n"
+          "${report.mode} ${args.path}: ${report.total_nodes} nodes (${total_fmt}, pruned=${report.pruned_files}), ${report.live_chunks} live/${report.tombstones} tombstones, reindexed=${report.reindexed_chunks}, fts_del=${report.fts_deleted}, dense=${report.dense_applied}, ${vec_kb} [fts=${report.fts_mode}, ${report.embed_backend}] (+${report.added} ~${report.modified} -${report.deleted})\n"
         )?
       }
     },
@@ -75,38 +280,8 @@ pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.
       std.sys.Stdio.write_out(view)?
     },
     "q" => {
-      let query_text = join_terms(args.terms)
-      if query_text.len() == 0 {
-        std.sys.Stdio.write_out("usage: bseek -m q [-p path] [-e ext] [-k hybrid|lex|sem] <query>\n")?
-        return
-      }
-
-      let arena = match bseek.scanner.walk.load_arena(args.path) {
-        .Some(a) => a,
-        .None => {
-          std.sys.Stdio.write_out("no .bseek/meta.bin found — run `bseek -m scan -p ${args.path}` first\n")?
-          return
-        },
-      }
-      let bitmaps = match bseek.scanner.walk.load_bitmaps(args.path) {
-        .Some(b) => b,
-        .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
-      }
-      let spans = match bseek.store.span.load_spans(args.path) {
-        .Some(s) => s,
-        .None => {
-          std.sys.Stdio.write_out("no .bseek/chunks.bin found — run `bseek -m scan -p ${args.path}` first\n")?
-          return
-        },
-      }
-
-      let vectors = bseek.search.vector.load_vectors(args.path)
-
-      let hits = provide { sql.sqlite.Open(db_path, .{}) } {
-        bseek.search.vector.query_hybrid(query_text, args.kind, arena, bitmaps, spans, vectors, args.ext, args.top)?
-      }
-      let toon = bseek.store.toon.format_hits_toon(args.path, hits, [], args.max_tokens)
-      std.sys.Stdio.write_out(toon)?
+      let no_vec: Option<Vec<i64>> = .None
+      run_query_cmd(args, no_vec)?
     },
     "span" => {
       if args.terms.len() == 0 {
@@ -151,12 +326,23 @@ pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.
       }
       let backend = bseek.search.embed.active_backend_label(args.path, cfg)
       let sample_text = join_terms(args.terms)
+      let ep_ok = bseek.search.embed.validate_endpoint(cfg.endpoint)
+      let ep_tag = if ep_ok { "valid" } else { "invalid" }
+      let auth_tag = if bseek.search.embed.resolve_api_key().len() > 0 { "bearer-env" } else { "none" }
       let req = bseek.search.embed.build_embedding_request_json(
         cfg,
         if sample_text.len() > 0 { sample_text } else { "verify_token" },
       )
       std.sys.Stdio.write_out(
-        "embed: backend=${backend} endpoint=${cfg.endpoint} model=${cfg.model} dims=${cfg.target_dims}\nsidecar: ${args.path}/.bseek/dense.jsonl\nrequest: ${req}\n"
+        "embed: backend=${backend} endpoint=${cfg.endpoint} (${ep_tag}) model=${cfg.model} dims=${cfg.target_dims} auth=${auth_tag}\ncache: ${args.path}/.bseek/dense.jsonl\nrun: bseek -m embed-run -p ${args.path} [limit]\nrequest: ${req}\n"
+      )?
+    },
+    "embed-apply" => {
+      let stats = bseek.search.embed.apply_sidecar_to_disk(args.path)?
+      let cfg = bseek.search.embed.load_embed_config(args.path)
+      let backend = bseek.search.embed.active_backend_label(args.path, cfg)
+      std.sys.Stdio.write_out(
+        "applied ${stats.applied} dense vectors (skipped=${stats.skipped}) -> .bseek/vectors.i8 [${backend}]\n"
       )?
     },
     "bench" => {
@@ -168,16 +354,53 @@ pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.
       bseek.mcp.server.serve_stdio(args.path)?
     },
     _ => {
-      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | rescan | tree | q | span | embed | bench | mcp)\n")?
+      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | rescan | tree | q | span | embed | embed-run | embed-apply | bench | mcp)\n")?
     },
   }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn main() -> u8 needs {
+  std.sys.Env,
+  std.sys.Stdio,
+  std.sys.Fs,
+  std.sys.Clock,
+  std.sys.Random,
+  std.sys.Net,
+  std.sys.Poll,
+  std.sys.TlsRoots,
+  std.sys.Dns,
+} {
   try {
     let parsed: CliArgs = cli.parse(std.os.args())?
     try {
-      run(parsed)?
+      let needs_live_http = parsed.mode == "embed-run"
+        || (parsed.mode == "q"
+          && parsed.kind != "lex"
+          && parsed.terms.len() > 0
+          && bseek.search.embed.has_dense_vectors(parsed.path))
+
+      if needs_live_http {
+        let r0 = http.ClientReactorConfig.default()
+        let r1 = http.ClientReactorConfig.with_allow_http(r0, true)
+        let reactor_cfg = http.ClientReactorConfig.with_allow_private_ips(r1, true)
+        let api_key = bseek.search.embed.resolve_api_key()
+        provide {
+          tls.Unaudited,
+          http.DnsLookup,
+          std.tasks.PoolTasks,
+          http.Client.Reactor(reactor_cfg),
+        } {
+          if api_key.len() > 0 {
+            provide { http.Client.Bearer(move api_key) } {
+              run_http_mode(parsed)?
+            }
+          } else {
+            run_http_mode(parsed)?
+          }
+        }
+      } else {
+        run(parsed)?
+      }
       0
     } catch {
       std.sys.IoError { .. } => 1,

@@ -245,8 +245,57 @@ pub fn exec_bseek_symbol(
 
   if matched_ids.len() == 0 {
     out.push("# no symbols matching '${query_sym}'\n")
-  } else if omitted > 0 {
-    out.push("# +${omitted} more symbols omitted by token_budget=${max_tokens}\n")
+  } else {
+    let target_cid = for mcid in matched_ids {
+      if spans.records[mcid.to_u64()].kind_id == 1 {
+        break mcid
+      }
+    } else {
+      matched_ids[0]
+    }
+    let first_rec = spans.records[target_cid.to_u64()]
+    let first_rel = bseek.store.arena.relative_path(arena, first_rec.span.file_id)
+    let first_full = bseek.scanner.walk.join_path(root, first_rel)
+    let cbuf = std.bytes.Bytes.new()
+    let read_ok = try {
+      std.sys.Fs.read_into(first_full, mut cbuf)?
+      true
+    } catch {
+      std.sys.IoError { .. } => false,
+    }
+    if read_ok {
+      let raw_bytes = cbuf.view_of()
+      let sb = first_rec.span.start_byte.to_u64()
+      let eb = if first_rec.span.end_byte.to_u64() <= raw_bytes.len() {
+        first_rec.span.end_byte.to_u64()
+      } else {
+        raw_bytes.len()
+      }
+      if sb < eb {
+        let span_text = std.text.from_utf8_lossy(raw_bytes[sb..eb])
+        let calls = if first_rel.ends_with(".blood") {
+          bseek.extract.chunker.extract_calls(span_text)
+        } else {
+          bseek.extract.chunker.extract_calls_for_file(first_rel, span_text)
+        }
+        if calls.len() > 0 {
+          let joined = ""
+          for cname in calls {
+            if joined.len() > 0 {
+              joined.push(", ")
+            }
+            joined.push(cname)
+          }
+          let call_line = "# calls(c${target_cid}): ${joined}\n"
+          if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(call_line) <= max_tokens {
+            out.push(call_line)
+          }
+        }
+      }
+    }
+    if omitted > 0 {
+      out.push("# +${omitted} more symbols omitted by token_budget=${max_tokens}\n")
+    }
   }
   ToolOutput { text: out, is_error: false }
 }

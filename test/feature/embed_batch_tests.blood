@@ -1,0 +1,236 @@
+/// Feature tests for in-binary `pkg/http` embedding client, Bearer env resolution, and workspace vector sync.
+namespace bseek.tests.feature.embed_batch
+
+test "validate_endpoint, resolve_api_key, and parse_embedding_batch_json handle Ollama and OpenAI" {
+  assert bseek.search.embed.validate_endpoint("http://127.0.0.1:11434/api/embeddings")
+  assert bseek.search.embed.validate_endpoint("https://api.example.com/v1/embeddings")
+  assert !bseek.search.embed.validate_endpoint("ftp://bad/endpoint")
+  assert !bseek.search.embed.validate_endpoint("http://")
+  assert !bseek.search.embed.validate_endpoint("http:///nohost")
+
+  provide { std.sys.Env.Test } {
+    assert bseek.search.embed.resolve_api_key() == ""
+    std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-fallback")
+    assert bseek.search.embed.resolve_api_key() == "sk-openai-fallback"
+    std.sys.Env.Test.set("BSEEK_EMBED_KEY", "sk-bseek-primary")
+    assert bseek.search.embed.resolve_api_key() == "sk-bseek-primary"
+  }
+
+  let batch_json = "{\"data\":[{\"index\":0,\"embedding\":[0.5,0.25]},{\"index\":1,\"embedding\":[-0.75,1.0]}]}"
+  let batch = bseek.search.embed.parse_embedding_batch_json(batch_json)
+  assert batch.len() == 2
+  assert batch[0][0] == 500000
+  assert batch[1][0] == -750000
+
+  let single_json = "{\"symbol\":\"data_loader\",\"embedding\":[0.1,-0.2,0.3]}"
+  let single = bseek.search.embed.parse_embedding_batch_json(single_json)
+  assert single.len() == 1
+  assert single[0][1] == -200000
+}
+
+test "in-binary fetch_embedding_http handles Ollama, OpenAI Bearer, and HTTP 503 via Client.Stub" {
+  let stub_cfg = http.ClientStubConfig.empty()
+  provide { http.Client.Stub(move stub_cfg) } {
+    http.ClientStubCtrl.on_post("/api/embeddings", 200, "{\"embedding\":[1.0,-0.5,0.25,0.0]}")
+    http.ClientStubCtrl.on_post("/v1/embeddings", 200, "{\"data\":[{\"index\":0,\"embedding\":[0.25,-1.0,0.5]}]}")
+    http.ClientStubCtrl.on_post("/v1/unavailable", 503, "{\"error\":\"model warming up\"}")
+
+    let ollama_cfg = bseek.search.embed.default_config()
+    let r1 = bseek.search.embed.fetch_embedding_http(ollama_cfg, "verify_token")
+    assert r1.ok
+    assert r1.raw_dims == 4
+    assert r1.vec_i8.len() == 512
+    assert r1.vec_i8[0] == 127
+    assert r1.vec_i8[1] == -63
+
+    let openai_cfg = bseek.search.embed.EmbedConfig {
+      backend: "dense",
+      endpoint: "https://api.example.com/v1/embeddings",
+      model: "text-embedding-3-small",
+      target_dims: 512,
+    }
+    let token = "sk-live-test"
+    let r2 = provide { http.Client.Bearer(move token) } {
+      bseek.search.embed.fetch_embedding_http(openai_cfg, "verify_token")
+    }
+    assert r2.ok
+    assert r2.raw_dims == 3
+    assert r2.vec_i8[1] == -127
+    assert r2.vec_i8[2] == 63
+
+    let fail_cfg = bseek.search.embed.EmbedConfig {
+      backend: "dense",
+      endpoint: "http://127.0.0.1:8080/v1/unavailable",
+      model: "bge-small",
+      target_dims: 512,
+    }
+    let r3 = bseek.search.embed.fetch_embedding_http(fail_cfg, "verify_token")
+    assert !r3.ok
+    assert r3.error.len() > 0
+  }
+}
+
+test "embed_workspace_http embeds chunks over http.Client.Stub, writes dense.jsonl, and powers query_hybrid_with_vec" {
+  let stub_cfg = http.ClientStubConfig.empty()
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(move stub_cfg) } {
+    http.ClientStubCtrl.on_post("/api/embeddings", 200, "{\"embedding\":[0.9,0.4,-0.2,0.7]}")
+
+    let root = "http_embed_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text("${root}/src/auth.blood", "pub fn verify_token(raw: str) -> bool {\n  raw.len() > 8\n}\n")?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    bseek.scanner.prune.save_tier0_pruned(root, scanned)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+    assert spans.records.len() == 1
+    let vecs = bseek.search.vector.build_vector_store(root, scanned.arena, spans)
+    bseek.search.vector.save_vectors(root, vecs)?
+
+    let cfg = bseek.search.embed.default_config()
+    assert !bseek.search.embed.has_dense_vectors(root)
+
+    let report = bseek.search.embed.embed_workspace_http(root, scanned.arena, spans, mut vecs, cfg, 0)?
+    assert report.embedded == 1
+    assert report.failed == 0
+    assert report.raw_dims == 4
+    assert bseek.search.embed.has_dense_vectors(root)
+
+    // Re-applying persisted dense.jsonl from disk succeeds cleanly
+    let disk_stats = bseek.search.embed.apply_sidecar_to_disk(root)?
+    assert disk_stats.applied == 1
+    assert disk_stats.skipped == 0
+
+    // Querying with an HTTP-fetched dense query vector matches the embedded chunk in the same 512-dim space
+    let q_res = bseek.search.embed.fetch_embedding_http(cfg, "user login credentials")
+    assert q_res.ok
+    let reloaded_vecs = bseek.search.vector.load_vectors(root)
+    let hits = bseek.search.vector.query_hybrid_with_vec(
+      "user login credentials",
+      .Some(q_res.vec_i8),
+      "sem",
+      scanned.arena,
+      scanned.bitmaps,
+      spans,
+      reloaded_vecs,
+      "blood",
+      5,
+    )?
+    assert hits.len() == 1
+    assert hits[0].symbol == "verify_token"
+    assert hits[0].score_millis >= 500
+  }
+}
+
+test "cli embed-run dispatches through run_http_mode over http.Client.Stub" {
+  let stub_cfg = http.ClientStubConfig.empty()
+  provide {
+    std.sys.MemFs,
+    std.sys.Stdio.Capture,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    sql.sqlite.Memory,
+    http.Client.Stub(move stub_cfg),
+  } {
+    http.ClientStubCtrl.on_post("/api/embeddings", 200, "{\"embedding\":[0.6,-0.3,0.8]}")
+
+    let root = "cli_embed_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text("${root}/src/app.blood", "pub fn verify_token(x: str) -> bool {\n  x.len() > 4\n}\n")?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    bseek.scanner.prune.save_tier0_pruned(root, scanned)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+    let vecs = bseek.search.vector.build_vector_store(root, scanned.arena, spans)
+    bseek.search.vector.save_vectors(root, vecs)?
+
+    let parsed: bseek.CliArgs = cli.parse(["-m", "embed-run", "-p", root.clone(), "1"])?
+    bseek.run_http_mode(parsed)?
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    assert out.contains("embedded 1 chunks")
+    assert bseek.search.embed.has_dense_vectors(root)
+  }
+}
+
+test "offline fail-fast circuit breaker trips after 2 cold-start failures and preserves prior dense.jsonl" {
+  assert !bseek.search.embed.should_trip_circuit(0, 0)
+  assert !bseek.search.embed.should_trip_circuit(0, 1)
+  assert bseek.search.embed.should_trip_circuit(0, 2)
+  assert !bseek.search.embed.should_trip_circuit(1, 4)
+  assert bseek.search.embed.should_trip_circuit(1, 5)
+
+  let stub_cfg = http.ClientStubConfig.empty()
+  provide {
+    std.sys.MemFs,
+    std.sys.Stdio.Capture,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    sql.sqlite.Memory,
+    http.Client.Stub(move stub_cfg),
+  } {
+    http.ClientStubCtrl.on_post("/api/embeddings", 503, "{\"error\":\"service offline\"}")
+
+    let root = "cb_offline_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    let multi_fn_src = "pub fn f1(x: str) -> bool {\n  x.len() > 1\n}\n\npub fn f2(x: str) -> bool {\n  x.len() > 2\n}\n\npub fn f3(x: str) -> bool {\n  x.len() > 3\n}\n\npub fn f4(x: str) -> bool {\n  x.len() > 4\n}\n\npub fn f5(x: str) -> bool {\n  x.len() > 5\n}\n\npub fn f6(x: str) -> bool {\n  x.len() > 6\n}\n"
+    std.sys.write_text("${root}/src/ops.blood", multi_fn_src)?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    bseek.scanner.prune.save_tier0_pruned(root, scanned)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+    assert spans.records.len() == 6
+    let vecs = bseek.search.vector.build_vector_store(root, scanned.arena, spans)
+    bseek.search.vector.save_vectors(root, vecs)?
+
+    let cfg = bseek.search.embed.default_config()
+    let report = bseek.search.embed.embed_workspace_http(root, scanned.arena, spans, mut vecs, cfg, 0)?
+    assert report.embedded == 0
+    assert report.failed == bseek.search.embed.cold_fail_fast_threshold()
+    assert report.skipped == 4
+    assert report.circuit_tripped
+    assert !bseek.search.embed.has_dense_vectors(root)
+
+    // CLI embed-run with an explicit limit of 5 also short-circuits after 2 failures (skipping the remaining 3).
+    let parsed: bseek.CliArgs = cli.parse(["-m", "embed-run", "-p", root.clone(), "5"])?
+    bseek.run_http_mode(parsed)?
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    assert out.contains("failed=2, skipped=3")
+    assert out.contains("[circuit-breaker tripped after 2 consecutive failures]")
+  }
+}
+
+test "partial embed-run merges newly embedded chunks without wiping existing live dense.jsonl entries" {
+  let stub_cfg = http.ClientStubConfig.empty()
+  provide {
+    std.sys.MemFs,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    sql.sqlite.Memory,
+    http.Client.Stub(move stub_cfg),
+  } {
+    http.ClientStubCtrl.on_post("/api/embeddings", 200, "{\"embedding\":[0.8,-0.4,0.2]}")
+
+    let root = "cb_merge_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text("${root}/src/two.blood", "pub fn alpha(x: str) -> bool {\n  x.len() > 1\n}\n\npub fn beta(x: str) -> bool {\n  x.len() > 2\n}\n")?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    bseek.scanner.prune.save_tier0_pruned(root, scanned)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+    assert spans.records.len() == 2
+    let vecs = bseek.search.vector.build_vector_store(root, scanned.arena, spans)
+    bseek.search.vector.save_vectors(root, vecs)?
+
+    // Seed dense.jsonl for both chunks (0 and 1), then re-embed only chunk 0 (max_chunks = 1).
+    let cfg = bseek.search.embed.default_config()
+    let full_rep = bseek.search.embed.embed_workspace_http(root, scanned.arena, spans, mut vecs, cfg, 0)?
+    assert full_rep.embedded == 2
+    assert !full_rep.circuit_tripped
+
+    let part_rep = bseek.search.embed.embed_workspace_http(root, scanned.arena, spans, mut vecs, cfg, 1)?
+    assert part_rep.embedded == 1
+    assert !part_rep.circuit_tripped
+
+    let entries = bseek.search.embed.load_dense_sidecar(root)
+    assert entries.len() == 2
+  }
+}
