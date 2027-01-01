@@ -9,28 +9,53 @@ pub struct CliArgs {
   @cli.Command(short: "p", help: "Target workspace or drive path", default: ".")
   path: str,
 
+  @cli.Command(short: "e", help: "Comma-separated ext/type filter (e.g. blood,md,rs)", default: "")
+  ext: str,
+
   @cli.Command(short: "d", help: "Max directory depth for tree view", default: "3")
   depth: u32,
 
-  @cli.Command(short: "n", help: "Max entries shown per directory", default: "12")
+  @cli.Command(short: "n", help: "Max entries per dir (tree) or max hits (q)", default: "15")
   top: u32,
 
   @cli.Command(short: "t", help: "Max token budget for TOON output", default: "650")
   max_tokens: u32,
 
-  @cli.Command(positional: true, help: "Search query or chunk IDs")
+  @cli.Command(positional: true, help: "Search query terms or chunk handles (e.g. c0 c4)")
   terms: Vec<str>,
 }
 
-pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+fn join_terms(terms: Vec<str>) -> str {
+  let out = ""
+  for t in terms {
+    if out.len() > 0 {
+      out.push(" ")
+    }
+    out.push(t)
+  }
+  out
+}
+
+pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+  let db_path = bseek.scanner.walk.join_path(
+    bseek.scanner.walk.join_path(args.path, ".bseek"),
+    "lexical.sqlite",
+  )
+
   match args.mode {
     "scan" => {
       let scanned = bseek.scanner.walk.scan_tree(args.path)?
       let total_fmt = bseek.store.arena.format_bytes(scanned.arena.total_bytes)
       let nodes_len = scanned.arena.nodes.len()
       bseek.scanner.walk.save_tier0(args.path, scanned)?
+
+      let chunk_count: u64 = provide { sql.sqlite.Open(db_path, .{}) } {
+        let spans = bseek.search.lexical.index_workspace_lexical(args.path, scanned.arena)?
+        spans.records.len()
+      }
+
       std.sys.Stdio.write_out(
-        "indexed ${args.path}: ${nodes_len} nodes, ${total_fmt} -> .bseek/meta.bin\n"
+        "indexed ${args.path}: ${nodes_len} nodes (${total_fmt}), ${chunk_count} lexical spans -> .bseek/\n"
       )?
     },
     "tree" => {
@@ -45,12 +70,70 @@ pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.Io
       std.sys.Stdio.write_out(view)?
     },
     "q" => {
-      let empty_hits: Vec<bseek.types.SearchHit> = []
-      let toon = bseek.store.toon.format_hits_toon(args.path, empty_hits, [], args.max_tokens)
+      let query_text = join_terms(args.terms)
+      if query_text.len() == 0 {
+        std.sys.Stdio.write_out("usage: bseek -m q [-p path] [-e ext] <query>\n")?
+        return
+      }
+
+      let arena = match bseek.scanner.walk.load_arena(args.path) {
+        .Some(a) => a,
+        .None => {
+          std.sys.Stdio.write_out("no .bseek/meta.bin found — run `bseek -m scan -p ${args.path}` first\n")?
+          return
+        },
+      }
+      let bitmaps = match bseek.scanner.walk.load_bitmaps(args.path) {
+        .Some(b) => b,
+        .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
+      }
+      let spans = match bseek.store.span.load_spans(args.path) {
+        .Some(s) => s,
+        .None => {
+          std.sys.Stdio.write_out("no .bseek/chunks.bin found — run `bseek -m scan -p ${args.path}` first\n")?
+          return
+        },
+      }
+
+      let hits = provide { sql.sqlite.Open(db_path, .{}) } {
+        bseek.search.lexical.query_lexical(query_text, arena, bitmaps, spans, args.ext, args.top)?
+      }
+      let toon = bseek.store.toon.format_hits_toon(args.path, hits, [], args.max_tokens)
       std.sys.Stdio.write_out(toon)?
     },
+    "span" => {
+      if args.terms.len() == 0 {
+        std.sys.Stdio.write_out("usage: bseek -m span [-p path] c0 [c4 ...]\n")?
+        return
+      }
+      let arena = match bseek.scanner.walk.load_arena(args.path) {
+        .Some(a) => a,
+        .None => {
+          std.sys.Stdio.write_out("no .bseek/meta.bin found — run `bseek -m scan -p ${args.path}` first\n")?
+          return
+        },
+      }
+      let spans = match bseek.store.span.load_spans(args.path) {
+        .Some(s) => s,
+        .None => {
+          std.sys.Stdio.write_out("no .bseek/chunks.bin found — run `bseek -m scan -p ${args.path}` first\n")?
+          return
+        },
+      }
+
+      let ids: Vec<u32> = []
+      for raw in args.terms {
+        match bseek.store.span.parse_chunk_handle(raw) {
+          .Some(id) => ids.push(id),
+          .None => {},
+        }
+      }
+
+      let body = bseek.store.span.fetch_spans_toon(args.path, arena, spans, ids, args.max_tokens)
+      std.sys.Stdio.write_out(body)?
+    },
     "mcp" => {
-      std.sys.Stdio.write_out("bseek mcp: ready to bind pkg/mcp stdio/http transport\n")?
+      std.sys.Stdio.write_out("bseek mcp: ready for Phase 3 pkg/mcp stdio server\n")?
     },
     _ => {
       std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | tree | q | span | mcp)\n")?
@@ -58,23 +141,26 @@ pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.Io
   }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
   try {
-    let parsed = cli.parse<CliArgs>(std.os.args())?
-    run(parsed)?
-    0
+    let parsed: CliArgs = cli.parse(std.os.args())?
+    try {
+      run(parsed)?
+      0
+    } catch {
+      std.sys.IoError { .. } => 1,
+      _ => 2,
+    }
   } catch {
-    std.sys.IoError { .. } => 1,
     u => cli.report(u),
   }
 }
 
-test "cli parses tree depth, top limit, and token budget" {
-  let argv: Vec<str> = ["-m", "tree", "-p", "/repo", "-d", "4", "-n", "15", "-t", "500"]
-  let parsed = cli.parse<CliArgs>(argv)?
-  assert parsed.mode == "tree"
-  assert parsed.path == "/repo"
-  assert parsed.depth == 4
-  assert parsed.top == 15
+test "cli parses query mode with ext filter and positional terms" {
+  let parsed: CliArgs = cli.parse(["-m", "q", "-p", "/repo", "-e", "blood,md", "-t", "500", "verify_token"])?
+  assert parsed.mode == "q"
+  assert parsed.ext == "blood,md"
   assert parsed.max_tokens == 500
+  assert parsed.terms.len() == 1
+  assert parsed.terms[0] == "verify_token"
 }

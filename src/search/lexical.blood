@@ -1,0 +1,229 @@
+namespace bseek.search.lexical
+
+/// Contentless FTS5 lexical indexing and BM25 search via Blood's `sql` + `sql.sqlite` (`bsqlite`).
+/// Row returned by BM25 FTS5 queries (negative bm25 score: closer to -inf is stronger match).
+@derive(sql.Row)
+pub struct Bm25Row {
+  pub chunk_id: i64,
+  pub rank_score: f64,
+}
+
+/// Initializes the contentless FTS5 virtual table inside the currently provided `sql` connection.
+pub fn init_schema() needs { sql.Db } fails { sql.Error } {
+  let _ = sql.exec(
+    "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(symbol, body, content='')",
+    [],
+  )?
+}
+
+/// Drops and rebuilds the contentless FTS5 table for a clean Tier-1 re-index.
+pub fn reset_schema() needs { sql.Db } fails { sql.Error } {
+  let _ = sql.exec("DROP TABLE IF EXISTS chunks_fts", [])?
+  init_schema()?
+}
+
+/// Sanitizes raw user/LLM query text into a safe FTS5 MATCH query with prefix matching (`term*`).
+pub fn build_fts_query(raw: str) -> str {
+  let out = ""
+  let cur = ""
+  let len = raw.len()
+  let i: u64 = 0
+  while i < len {
+    let b = raw.byte(i)
+    let is_token_char = (b >= 65 && b <= 90)
+      || (b >= 97 && b <= 122)
+      || (b >= 48 && b <= 57)
+    if is_token_char {
+      cur.push(raw[i..(i + 1)].clone())
+    } else if cur.len() > 0 {
+      if out.len() > 0 {
+        out.push(" ")
+      }
+      out.push("${cur}*")
+      cur = ""
+    }
+    i = i + 1
+  }
+  if cur.len() > 0 {
+    if out.len() > 0 {
+      out.push(" ")
+    }
+    out.push("${cur}*")
+  }
+  out
+}
+
+/// Converts a comma-separated extension filter (e.g. "blood,md,rs") into `ExtBitmaps` bucket IDs.
+pub fn parse_ext_buckets(ext_filter: str) -> Vec<u16> {
+  let out: Vec<u16> = []
+  let trimmed = ext_filter.trim()
+  if trimmed.len() == 0 {
+    return out
+  }
+
+  let len = trimmed.len()
+  let seg_start: u64 = 0
+  let i: u64 = 0
+  while i <= len {
+    let at_end = i == len
+    if at_end || trimmed.byte(i) == 44 {
+      let tok = trimmed[seg_start..i].trim().clone()
+      if tok.len() > 0 {
+        let bucket = map_filter_token(tok)
+        out.push(bucket)
+      }
+      seg_start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn map_filter_token(tok: str) -> u16 {
+  match tok {
+    "blood" => 1,
+    "code" | "sys" | "rs" | "c" | "zig" | "go" => 2,
+    "web" | "ts" | "js" | "html" | "css" => 3,
+    "doc" | "docs" | "md" | "pdf" | "txt" => 4,
+    "cfg" | "config" | "sql" | "toml" | "json" | "yaml" => 5,
+    "media" | "img" | "png" | "mp4" => 6,
+    "bin" | "zip" | "archive" => 7,
+    _ => bseek.scanner.walk.classify_ext(".${tok}"),
+  }
+}
+
+/// Walks all text/code nodes in `arena`, chunks them, saves `.bseek/chunks.bin`, and populates contentless FTS5.
+pub fn index_workspace_lexical(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+) -> bseek.store.span.SpanStore needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
+  reset_schema()?
+  let store = bseek.store.span.new_span_store()
+
+  let idx: u64 = 0
+  while idx < arena.nodes.len() {
+    let node = arena.nodes[idx]
+    let is_dir = bseek.store.arena.is_dir_node(node)
+    let eligible = !is_dir
+      && bseek.extract.chunker.is_text_bucket(node.ext_id)
+      && node.size_bytes > 0
+      && node.size_bytes <= bseek.extract.chunker.max_indexable_bytes()
+
+    if eligible {
+      let file_id = idx.to_u32()
+      let rel = bseek.store.arena.relative_path(arena, file_id)
+      let full = bseek.scanner.walk.join_path(root, rel)
+      let name = bseek.store.arena.node_name(arena, file_id)
+
+      let buf = std.bytes.Bytes.new()
+      let ok = try {
+        std.sys.Fs.read_into(full, mut buf)?
+        true
+      } catch {
+        _ => false,
+      }
+
+      if ok {
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        let chunks = bseek.extract.chunker.chunk_text(file_id, name, text, 60)
+        for ch in chunks {
+          let chunk_id = bseek.store.span.push_chunk(mut store, ch.span, ch.kind_id, ch.symbol)
+          let _ = sql.exec(
+            "INSERT INTO chunks_fts(rowid, symbol, body) VALUES(?, ?, ?)",
+            [sql.int((chunk_id + 1).to_i64()), sql.text(ch.symbol), sql.text(ch.body)],
+          )?
+        }
+      }
+    }
+    idx = idx + 1
+  }
+
+  bseek.store.span.save_spans(root, store)?
+  store
+}
+
+/// Executes a BM25 lexical search over contentless FTS5, filtered by `ExtBitmaps` when `ext_filter` is non-empty.
+pub fn query_lexical(
+  raw_query: str,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans: bseek.store.span.SpanStore,
+  ext_filter: str,
+  limit: u32,
+) -> Vec<bseek.types.SearchHit> needs { sql.Db } fails { sql.Error } {
+  let fts_q = build_fts_query(raw_query)
+  if fts_q.len() == 0 {
+    return []
+  }
+
+  let filter_buckets = parse_ext_buckets(ext_filter)
+  let use_mask = filter_buckets.len() > 0
+  let mask_words = if use_mask {
+    bseek.store.bitmap.union_buckets(bitmaps, filter_buckets)
+  } else {
+    []
+  }
+
+  // Over-fetch candidates when a file-type bitmap filter is active.
+  let fetch_limit: i64 = if use_mask { (limit * 6).to_i64() } else { limit.to_i64() }
+
+  let rows: Vec<Bm25Row> = sql.query_as(
+    "SELECT rowid AS chunk_id, bm25(chunks_fts) AS rank_score FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank_score LIMIT ?",
+    [sql.text(fts_q), sql.int(fetch_limit)],
+  )?
+
+  let hits: Vec<bseek.types.SearchHit> = []
+  for row in rows {
+    if hits.len().to_u32() >= limit {
+      break
+    }
+    if row.chunk_id <= 0 {
+      continue
+    }
+    let cid = (row.chunk_id - 1).to_u32()
+    if cid.to_u64() >= spans.records.len() {
+      continue
+    }
+    let rec = spans.records[cid.to_u64()]
+    if use_mask && !bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id) {
+      continue
+    }
+
+    let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+    let sym = bseek.store.span.chunk_symbol(spans, cid)
+    let kind = bseek.extract.chunker.kind_label(rec.kind_id)
+    let end_line = rec.span.start_line + rec.span.line_count - 1
+
+    let mag = if row.rank_score < 0.0 { -row.rank_score } else { row.rank_score }
+    let norm = ((mag / (mag + 2.0)) * 1000.0).to_u64().to_u32()
+    let score_millis = if norm == 0 { 1 } else { norm }
+
+    hits.push(bseek.types.SearchHit {
+      chunk_id: cid,
+      rel_path: rel,
+      start_line: rec.span.start_line,
+      end_line: end_line,
+      kind: kind,
+      symbol: sym,
+      score_millis: score_millis,
+    })
+  }
+  hits
+}
+
+test "contentless fts5 indexes workspace in memory and filters hits by file type bitmap" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    std.sys.write_text("repo/README.md", "# Auth Guide\nSession token expiration rules.\n")?
+    std.sys.write_text("repo/src/jwt.blood", "namespace auth\n\npub fn verify_token(raw: str) -> bool {\n  raw.len() > 8\n}\n")?
+
+    let scanned = bseek.scanner.walk.scan_tree("repo")?
+    let spans = index_workspace_lexical("repo", scanned.arena)?
+    assert spans.records.len() >= 2
+
+    let hits = query_lexical("verify_token", scanned.arena, scanned.bitmaps, spans, "blood", 10)?
+    assert hits.len() == 1
+    assert hits[0].symbol == "verify_token"
+    assert hits[0].rel_path == "src/jwt.blood"
+  }
+}

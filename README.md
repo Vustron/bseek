@@ -14,7 +14,7 @@
 
 ## Quick Start
 
-Requires [Blood](https://blood-lang.org) (`v0.0.29`+):
+Requires [Blood](https://blood-lang.org) (`v0.0.30`+):
 
 ```bash
 blood test

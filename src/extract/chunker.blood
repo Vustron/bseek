@@ -1,0 +1,218 @@
+namespace bseek.extract.chunker
+
+/// Structural line-and-symbol chunker emitting exact byte offsets without duplicating text on disk.
+/// Maximum file size indexed by Tier-1 lexical search (2 MiB) to skip minified/generated blobs.
+pub fn max_indexable_bytes() -> u64 {
+  2097152
+}
+
+/// Returns true if `ext_id` is a text, code, docs, or config bucket suitable for lexical chunking.
+/// Buckets: 1=Blood, 2=Systems, 3=Web, 4=Docs, 5=Data/Config.
+pub fn is_text_bucket(ext_id: u16) -> bool {
+  ext_id >= 1 && ext_id <= 5
+}
+
+/// Ephemeral chunk passed to contentless FTS5 during indexing; `body` is never persisted.
+pub struct ExtractedChunk {
+  pub span: bseek.types.ChunkSpan,
+  pub kind_id: u16,
+  pub symbol: str,
+  pub body: str,
+}
+
+/// Maps compact numeric `kind_id` to short TOON column labels.
+pub fn kind_label(kind_id: u16) -> str {
+  match kind_id {
+    1 => "fn",
+    2 => "type",
+    3 => "mod",
+    4 => "h",
+    _ => "blk",
+  }
+}
+
+/// Detects structural boundaries (functions, types, Markdown headings) and extracts a short symbol name.
+pub fn detect_boundary(line: str) -> Option<(u16, str)> {
+  let trimmed = line.trim()
+  if trimmed.len() == 0 {
+    return .None
+  }
+
+  // Markdown headings (# Title, ## Section, ### Sub)
+  if trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+    let title = strip_leading_hashes(trimmed)
+    return .Some((4, title))
+  }
+
+  // Blood / Rust / Go / TS / Python declarations
+  if trimmed.starts_with("pub fn ") || trimmed.starts_with("fn ") || trimmed.starts_with("def ") || trimmed.starts_with("func ") || trimmed.starts_with("function ") || trimmed.starts_with("export function ") {
+    return .Some((1, extract_ident_after_keyword(trimmed)))
+  }
+
+  if trimmed.starts_with("pub struct ") || trimmed.starts_with("struct ") || trimmed.starts_with("pub enum ") || trimmed.starts_with("enum ") || trimmed.starts_with("class ") || trimmed.starts_with("interface ") || trimmed.starts_with("trait ") {
+    return .Some((2, extract_ident_after_keyword(trimmed)))
+  }
+
+  if trimmed.starts_with("namespace ") || trimmed.starts_with("module ") || trimmed.starts_with("package ") {
+    return .Some((3, extract_ident_after_keyword(trimmed)))
+  }
+
+  .None
+}
+
+/// Splits UTF-8 file text into structural chunks (capped at `max_lines` lines per chunk).
+pub fn chunk_text(
+  file_id: u32,
+  file_name: str,
+  text: str,
+  max_lines: u16,
+) -> Vec<ExtractedChunk> {
+  let out: Vec<ExtractedChunk> = []
+  let total_len: u64 = text.len()
+  if total_len == 0 {
+    return out
+  }
+
+  let cur_start_byte: u64 = 0
+  let cur_start_line: u16 = 1
+  let cur_line_count: u16 = 0
+  let cur_kind: u16 = 0
+  let cur_symbol: str = file_name.clone()
+
+  let pos: u64 = 0
+  let line_num: u16 = 1
+
+  while pos < total_len {
+    let line_end = find_newline(text, pos)
+    let next_pos = if line_end < total_len { line_end + 1 } else { total_len }
+    let line = text[pos..line_end].clone()
+
+    let boundary = detect_boundary(line)
+    let should_split = match boundary {
+      .Some(_) => cur_line_count > 0,
+      .None => cur_line_count >= max_lines,
+    }
+
+    if should_split && pos > cur_start_byte {
+      out.push(ExtractedChunk {
+        span: bseek.types.ChunkSpan {
+          file_id: file_id,
+          start_byte: cur_start_byte.to_u32(),
+          end_byte: pos.to_u32(),
+          start_line: cur_start_line,
+          line_count: cur_line_count,
+        },
+        kind_id: cur_kind,
+        symbol: cur_symbol.clone(),
+        body: text[cur_start_byte..pos].clone(),
+      })
+      cur_start_byte = pos
+      cur_start_line = line_num
+      cur_line_count = 0
+      cur_kind = 0
+      cur_symbol = file_name.clone()
+    }
+
+    if cur_line_count == 0 {
+      match boundary {
+        .Some((k, sym)) => {
+          cur_kind = k
+          cur_symbol = sym
+        },
+        .None => {},
+      }
+    }
+
+    cur_line_count = cur_line_count + 1
+    pos = next_pos
+    line_num = line_num + 1
+  }
+
+  if total_len > cur_start_byte && cur_line_count > 0 {
+    out.push(ExtractedChunk {
+      span: bseek.types.ChunkSpan {
+        file_id: file_id,
+        start_byte: cur_start_byte.to_u32(),
+        end_byte: total_len.to_u32(),
+        start_line: cur_start_line,
+        line_count: cur_line_count,
+      },
+      kind_id: cur_kind,
+      symbol: cur_symbol,
+      body: text[cur_start_byte..total_len].clone(),
+    })
+  }
+
+  out
+}
+
+fn find_newline(text: str, from: u64) -> u64 {
+  let len = text.len()
+  let i: u64 = from
+  while i < len {
+    if text.byte(i) == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  len
+}
+
+fn strip_leading_hashes(s: str) -> str {
+  let len = s.len()
+  let i: u64 = 0
+  while i < len && (s.byte(i) == 35 || s.byte(i) == 32) {
+    i = i + 1
+  }
+  s[i..len].trim().clone()
+}
+
+fn extract_ident_after_keyword(line: str) -> str {
+  let rest = line.trim().clone()
+  let prefixes = [
+    "pub fn ", "pub struct ", "pub enum ", "export function ",
+    "fn ", "struct ", "enum ", "def ", "func ", "function ",
+    "class ", "interface ", "trait ", "namespace ", "module ", "package ",
+  ]
+  for p in prefixes {
+    if rest.starts_with(p) {
+      let after = rest[p.len()..rest.len()].trim().clone()
+      return take_ident_prefix(after)
+    }
+  }
+  take_ident_prefix(rest)
+}
+
+fn take_ident_prefix(s: str) -> str {
+  let len = s.len()
+  let i: u64 = 0
+  while i < len {
+    let b = s.byte(i)
+    let is_ok = (b >= 65 && b <= 90)
+      || (b >= 97 && b <= 122)
+      || (b >= 48 && b <= 57)
+      || b == 95
+      || b == 46
+    if !is_ok {
+      break
+    }
+    i = i + 1
+  }
+  if i == 0 {
+    return "anon"
+  }
+  s[0..i].clone()
+}
+
+test "chunker splits blood source on fn and struct boundaries with accurate byte spans" {
+  let sample = "namespace demo\n\npub struct Auth {\n  pub key: str,\n}\n\npub fn verify_token(x: str) -> bool {\n  x.len() > 0\n}\n"
+  let chunks = chunk_text(7, "auth.blood", sample, 60)
+
+  assert chunks.len() >= 2
+  assert chunks[0].span.file_id == 7
+  let last = chunks[chunks.len() - 1]
+  assert last.symbol == "verify_token"
+  assert last.kind_id == 1
+  let slice = sample[last.span.start_byte.to_u64()..last.span.end_byte.to_u64()].clone()
+  assert slice.starts_with("pub fn verify_token")
+}

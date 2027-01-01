@@ -131,6 +131,26 @@ pub fn load_arena(root: str) -> Option<bseek.store.arena.FileArena> needs { std.
   bseek.store.arena.decode_arena(buf.view_of())
 }
 
+/// Loads previously persisted `ExtBitmaps` from `root/.bseek/bitmaps.bin` if present.
+pub fn load_bitmaps(root: str) -> Option<bseek.store.bitmap.ExtBitmaps> needs { std.sys.Fs } {
+  let bmp_path = join_path(join_path(root, ".bseek"), "bitmaps.bin")
+  let exists = std.sys.Fs.exists(bmp_path) ?? false
+  if !exists {
+    return .None
+  }
+  let buf = std.bytes.Bytes.new()
+  let ok = try {
+    std.sys.Fs.read_into(bmp_path, mut buf)?
+    true
+  } catch {
+    _ => false,
+  }
+  if !ok {
+    return .None
+  }
+  bseek.store.bitmap.decode_bitmaps(buf.view_of())
+}
+
 test "recursive scan indexes nested files, rolls up sizes, and persists meta.bin in MemFs" {
   provide { std.sys.MemFs } {
     std.sys.Fs.make_dir_all("repo/src/store")?

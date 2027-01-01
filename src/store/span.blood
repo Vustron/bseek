@@ -1,0 +1,295 @@
+namespace bseek.store.span
+
+/// Compact binary ChunkSpan store (`.bseek/chunks.bin`) and zero-duplicate disk span reader.
+/// Fixed 24-byte record tying a 16-byte ChunkSpan to its packed symbol label.
+@derive(Eq, Show)
+pub struct ChunkRecord {
+  pub span: bseek.types.ChunkSpan,
+  pub sym_offset: u32,
+  pub sym_len: u16,
+  pub kind_id: u16,
+}
+
+/// In-memory mirror of `.bseek/chunks.bin`.
+pub struct SpanStore {
+  pub records: Vec<ChunkRecord>,
+  pub symbols: str,
+}
+
+pub fn new_span_store() -> SpanStore {
+  SpanStore {
+    records: [],
+    symbols: "",
+  }
+}
+
+/// Appends a chunk record and returns its dense `u32` chunk ID (matching SQLite `rowid`).
+pub fn push_chunk(
+  mut store: SpanStore,
+  span: bseek.types.ChunkSpan,
+  kind_id: u16,
+  symbol: str,
+) -> u32 {
+  let sym_offset = store.symbols.len().to_u32()
+  let sym_len = symbol.len().to_u16()
+  store.symbols.push(symbol)
+
+  let id = store.records.len().to_u32()
+  store.records.push(ChunkRecord {
+    span: span,
+    sym_offset: sym_offset,
+    sym_len: sym_len,
+    kind_id: kind_id,
+  })
+  id
+}
+
+/// Returns the symbol string stored for `chunk_id`.
+pub fn chunk_symbol(store: SpanStore, chunk_id: u32) -> str {
+  let rec = store.records[chunk_id.to_u64()]
+  let start = rec.sym_offset.to_u64()
+  let end = start + rec.sym_len.to_u64()
+  store.symbols[start..end].clone()
+}
+
+/// Parses chunk handles like "c91" or "91" into `Option<u32>`.
+pub fn parse_chunk_handle(raw: str) -> Option<u32> {
+  let s = raw.trim()
+  let digits = if s.starts_with("c") || s.starts_with("C") {
+    s[1..s.len()].clone()
+  } else {
+    s.clone()
+  }
+  if digits.len() == 0 {
+    return .None
+  }
+  let acc: u32 = 0
+  let len = digits.len()
+  let i: u64 = 0
+  while i < len {
+    let b = digits.byte(i)
+    if b < 48 || b > 57 {
+      return .None
+    }
+    acc = (acc * 10) + (b - 48).to_u32()
+    i = i + 1
+  }
+  .Some(acc)
+}
+
+/// Encodes `SpanStore` into `.bseek/chunks.bin` (magic "BSC1").
+pub fn encode_spans(store: SpanStore) -> std.bytes.Bytes {
+  let rec_bytes = store.records.len() * 24
+  let sym_len = store.symbols.len()
+  let buf = std.bytes.Bytes.with_capacity(16 + rec_bytes + sym_len)
+
+  buf.push_bytes(b"BSC1")
+  buf.push_u32_le(1)
+  buf.push_u32_le(store.records.len().to_u32())
+  buf.push_u32_le(sym_len.to_u32())
+
+  for rec in store.records {
+    buf.push_u32_le(rec.span.file_id)
+    buf.push_u32_le(rec.span.start_byte)
+    buf.push_u32_le(rec.span.end_byte)
+    buf.push_u16_le(rec.span.start_line)
+    buf.push_u16_le(rec.span.line_count)
+    buf.push_u32_le(rec.sym_offset)
+    buf.push_u16_le(rec.sym_len)
+    buf.push_u16_le(rec.kind_id)
+  }
+
+  buf.push_str(store.symbols)
+  buf
+}
+
+/// Decodes `.bseek/chunks.bin` back into a `SpanStore`.
+pub fn decode_spans(raw: [u8]) -> Option<SpanStore> {
+  let r = std.bytes.Reader.new(raw)
+  let magic = r.take(4)?
+  if magic[0] != 66 || magic[1] != 83 || magic[2] != 67 || magic[3] != 49 {
+    return .None
+  }
+  let version = r.u32_le()?
+  if version != 1 {
+    return .None
+  }
+  let count = r.u32_le()?.to_u64()
+  let sym_len = r.u32_le()?.to_u64()
+
+  let records: Vec<ChunkRecord> = []
+  let i: u64 = 0
+  while i < count {
+    let file_id = r.u32_le()?
+    let start_byte = r.u32_le()?
+    let end_byte = r.u32_le()?
+    let start_line = r.u16_le()?
+    let line_count = r.u16_le()?
+    let sym_offset = r.u32_le()?
+    let slen = r.u16_le()?
+    let kind_id = r.u16_le()?
+    records.push(ChunkRecord {
+      span: bseek.types.ChunkSpan {
+        file_id: file_id,
+        start_byte: start_byte,
+        end_byte: end_byte,
+        start_line: start_line,
+        line_count: line_count,
+      },
+      sym_offset: sym_offset,
+      sym_len: slen,
+      kind_id: kind_id,
+    })
+    i = i + 1
+  }
+
+  let sym_slice = r.take(sym_len)?
+  let symbols = std.text.from_utf8_lossy(sym_slice)
+
+  .Some(SpanStore {
+    records: records,
+    symbols: symbols,
+  })
+}
+
+/// Persists `.bseek/chunks.bin` inside `root/.bseek/`.
+pub fn save_spans(root: str, store: SpanStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+  let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
+  std.sys.Fs.make_dir_all(idx_dir)?
+  let encoded = encode_spans(store)
+  std.sys.Fs.write(bseek.scanner.walk.join_path(idx_dir, "chunks.bin"), encoded.into_vec())?
+}
+
+/// Loads `.bseek/chunks.bin` from `root/.bseek/` if present.
+pub fn load_spans(root: str) -> Option<SpanStore> needs { std.sys.Fs } {
+  let path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "chunks.bin")
+  let exists = std.sys.Fs.exists(path) ?? false
+  if !exists {
+    return .None
+  }
+  let buf = std.bytes.Bytes.new()
+  let ok = try {
+    std.sys.Fs.read_into(path, mut buf)?
+    true
+  } catch {
+    _ => false,
+  }
+  if !ok {
+    return .None
+  }
+  decode_spans(buf.view_of())
+}
+
+/// Reads exact byte offsets for one or more chunk IDs directly from disk, formatted with line numbers.
+pub fn fetch_spans_toon(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  store: SpanStore,
+  chunk_ids: Vec<u32>,
+  max_tokens: u32,
+) -> str needs { std.sys.Fs } {
+  let out = ""
+  for cid in chunk_ids {
+    if cid.to_u64() >= store.records.len() {
+      out.push("# c${cid}: out of range\n")
+      continue
+    }
+    let rec = store.records[cid.to_u64()]
+    let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+    let full = bseek.scanner.walk.join_path(root, rel)
+    let sym = chunk_symbol(store, cid)
+    let kind = bseek.extract.chunker.kind_label(rec.kind_id)
+    let end_line = rec.span.start_line + rec.span.line_count - 1
+
+    let header = "--- c${cid}|${rel}:${rec.span.start_line}-${end_line}|${kind}|${sym} ---\n"
+    if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(header) > max_tokens {
+      out.push("# truncated by token_budget=${max_tokens}\n")
+      break
+    }
+    out.push(header)
+
+    let buf = std.bytes.Bytes.new()
+    let read_ok = try {
+      std.sys.Fs.read_into(full, mut buf)?
+      true
+    } catch {
+      _ => false,
+    }
+    if !read_ok {
+      out.push("# [unreadable on disk]\n")
+      continue
+    }
+
+    let raw = buf.view_of()
+    let s = rec.span.start_byte.to_u64()
+    let e = if rec.span.end_byte.to_u64() <= raw.len() { rec.span.end_byte.to_u64() } else { raw.len() }
+    if s >= e {
+      out.push("# [stale byte span — rerun bseek -m scan]\n")
+      continue
+    }
+
+    let body = std.text.from_utf8_lossy(raw[s..e])
+    let numbered = prefix_line_numbers(body, rec.span.start_line, max_tokens - bseek.store.toon.estimate_tokens(out))
+    out.push(numbered)
+  }
+  out
+}
+
+fn prefix_line_numbers(body: str, start_line: u16, remaining_tokens: u32) -> str {
+  let out = ""
+  let pos: u64 = 0
+  let len = body.len()
+  let line_no = start_line
+
+  while pos < len {
+    let end = pos
+    while end < len && body.byte(end) != 10 {
+      end = end + 1
+    }
+    let line = body[pos..end].clone()
+    let formatted = "${line_no}| ${line}\n"
+    if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(formatted) > remaining_tokens {
+      out.push("# [span truncated by token_budget]\n")
+      break
+    }
+    out.push(formatted)
+    line_no = line_no + 1
+    pos = if end < len { end + 1 } else { len }
+  }
+  out
+}
+
+test "span store round-trips binary encoding and fetches live disk slice in MemFs" {
+  provide { std.sys.MemFs } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    let content = "namespace app\n\npub fn hello() -> u32 {\n  42\n}\n"
+    std.sys.write_text("repo/src/app.blood", content)?
+
+    let scanned = bseek.scanner.walk.scan_tree("repo")?
+    let fid: u32 = 0
+    let i: u64 = 0
+    while i < scanned.arena.nodes.len() {
+      if bseek.store.arena.node_name(scanned.arena, i.to_u32()) == "app.blood" {
+        fid = i.to_u32()
+      }
+      i = i + 1
+    }
+
+    let chunks = bseek.extract.chunker.chunk_text(fid, "app.blood", content, 60)
+    let store = new_span_store()
+    for ch in chunks {
+      let _ = push_chunk(mut store, ch.span, ch.kind_id, ch.symbol)
+    }
+
+    save_spans("repo", store)?
+    match load_spans("repo") {
+      .Some(restored) => {
+        assert restored.records.len() == chunks.len()
+        assert parse_chunk_handle("c0") == .Some(0)
+        let fetched = fetch_spans_toon("repo", scanned.arena, restored, [0], 400)
+        assert fetched.len() > 0
+      },
+      .None => assert false,
+    }
+  }
+}
