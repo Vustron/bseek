@@ -15,40 +15,48 @@ struct WalkStats {
   pruned_bytes: u64,
 }
 
-/// Lowercases ASCII letters in a filename or extension token.
+/// Lowercases ASCII letters in a UTF-8 string using contiguous run slices (safe on multi-byte UTF-8).
 pub fn lower_ascii_str(s: str) -> str {
   let table = "0123456789abcdefghijklmnopqrstuvwxyz"
   let out = ""
   let len = s.len()
+  let run_start: u64 = 0
   let i: u64 = 0
   while i < len {
     let b = s.byte(i)
     if b >= 65 && b <= 90 {
+      if i > run_start {
+        out.push(s[run_start..i].clone())
+      }
       let idx = (10 + ((b + 32) - 97)).to_u64()
       out.push(table[idx..(idx + 1)].clone())
-    } else {
-      out.push(s[i..(i + 1)].clone())
+      run_start = i + 1
     }
     i = i + 1
+  }
+  if len > run_start {
+    out.push(s[run_start..len].clone())
   }
   out
 }
 
-/// Returns true for cache/build/IDE directories skipped during default scans.
+/// Returns true for cache/build/IDE/agent-tooling directories skipped during default scans.
 pub fn should_skip_dir(name: str) -> bool {
   match name {
     ".git" | ".blood" | ".bseek" | "node_modules" | "target" | "dist" | "__pycache__" | ".venv" => true,
     ".next" | ".nuxt" | ".svelte-kit" | ".dart_tool" | ".idea" | ".vs" => true,
+    ".cursor" | ".vscode" | ".claude" | ".windsurf" => true,
     _ => false,
   }
 }
 
-/// Returns true for lockfiles, minified bundles, source maps, and VCS/OS metadata excluded from text search indexing.
+/// Returns true for lockfiles, IDE stubs, minified bundles, and generated files excluded from search indexing.
 pub fn should_skip_index_file(name: str) -> bool {
   let low = lower_ascii_str(name)
   match low {
     "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "packages.lock.json" => true,
     "go.sum" | ".gitignore" | ".gitattributes" | ".ds_store" | "thumbs.db" => true,
+    "_ide_helper.php" | "_ide_helper_models.php" | ".phpstorm.meta.php" => true,
     _ => {
       if low.ends_with(".lock")
         || low.ends_with(".lockb")
@@ -58,12 +66,28 @@ pub fn should_skip_index_file(name: str) -> bool {
         || low.ends_with(".bundle.js")
         || low.ends_with(".js.map")
         || low.ends_with(".css.map")
-        || low.ends_with(".ts.map") {
+        || low.ends_with(".ts.map")
+        || low.ends_with(".g.dart")
+        || low.ends_with(".freezed.dart")
+        || low.ends_with(".pb.go")
+        || low.ends_with(".generated.ts")
+        || low.ends_with(".generated.php") {
         return true
       }
       false
     },
   }
+}
+
+/// Returns true for generated framework cache or audit paths excluded from search, caller, and grep results.
+pub fn should_skip_index_path(rel_path: str) -> bool {
+  let low = lower_ascii_str(rel_path)
+  low.starts_with("bootstrap/cache/")
+    || low.starts_with("storage/framework/")
+    || low.starts_with("storage/logs/")
+    || low.starts_with("storage/inertia-devtools/")
+    || low.starts_with(".cursor/")
+    || low.starts_with(".token-optimizer-audit")
 }
 
 /// Inspects up to the first 4,096 bytes of a file to confirm NUL-free valid UTF-8 text.

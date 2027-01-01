@@ -288,3 +288,101 @@ test "per-file hit diversity prevents one large file from monopolizing top resul
     assert single_file.len() == 6
   }
 }
+
+test "bseek_grep and lower_ascii_str never trap on multi-byte utf8 characters crossing byte 140" {
+  let long_prefix = "return 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let utf8_line = "${long_prefix}—₱é😀|tail';"
+  let preview = bseek.search.refs.sanitize_toon_preview(utf8_line)
+  assert preview.ends_with("...")
+  assert !preview.contains("|")
+  assert bseek.scanner.walk.lower_ascii_str("Résumé_₱100.PHP") == "résumé_₱100.php"
+
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "utf8_grep_repo"
+    std.sys.Fs.make_dir_all("${root}/app")?
+    let php_utf8 = "<?php\nfunction formatAmount() {\n  ${utf8_line}\n}\n"
+    std.sys.write_text("${root}/app/Money.php", php_utf8)?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    bseek.scanner.prune.save_tier0_pruned(root, scanned)?
+    let _spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+
+    let session = bseek.mcp.server.new_session(root)
+    let grep_out = bseek.mcp.server.exec_bseek_grep(session, "{\"pattern\":\"return\",\"ext\":\"php\"}")
+    assert !grep_out.is_error
+    assert grep_out.text.contains("app/Money.php:3|")
+  }
+}
+
+test "php bseek_symbol finds route ::class, static ::, new, use, and type-hint callers while skipping _ide_helper and .cursor" {
+  assert bseek.search.vector.min_semantic_score() >= 260
+
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "php_callers_repo"
+    std.sys.Fs.make_dir_all("${root}/app/Http/Controllers")?
+    std.sys.Fs.make_dir_all("${root}/modules/Approval/Models")?
+    std.sys.Fs.make_dir_all("${root}/modules/Approval/Services")?
+    std.sys.Fs.make_dir_all("${root}/routes")?
+    std.sys.Fs.make_dir_all("${root}/bootstrap/cache")?
+    std.sys.Fs.make_dir_all("${root}/.cursor/skills")?
+
+    let dollar = std.text.from_utf8_lossy(b"$")
+
+    std.sys.write_text(
+      "${root}/app/Http/Controllers/HealthController.php",
+      "<?php\nnamespace App\\Http\\Controllers;\n\nclass HealthController {\n  public function index() {\n    return 'ok';\n  }\n}\n",
+    )?
+    std.sys.write_text(
+      "${root}/routes/api.php",
+      "<?php\nuse App\\Http\\Controllers\\HealthController;\n\nRoute::get('/health', [HealthController::class, 'index']);\n",
+    )?
+    std.sys.write_text(
+      "${root}/modules/Approval/Models/ApprovalRequestStep.php",
+      "<?php\nnamespace Modules\\Approval\\Models;\n\nclass ApprovalRequestStep {\n  public function markDone() {\n    return true;\n  }\n}\n",
+    )?
+    std.sys.write_text(
+      "${root}/modules/Approval/Models/ApprovalRequestStepFactory.php",
+      "<?php\nclass ApprovalRequestStepFactory {\n  public function makeStep() {\n    return new ApprovalRequestStep();\n  }\n}\n",
+    )?
+    let svc_src = "<?php\nuse Modules\\Approval\\Models\\ApprovalRequestStep;\n\nclass ApprovalWorkflowService {\n  public function advance(ApprovalRequestStep "
+    svc_src.push(dollar)
+    svc_src.push("step) {\n    return ApprovalRequestStep::query();\n  }\n}\n")
+    std.sys.write_text("${root}/modules/Approval/Services/ApprovalWorkflowService.php", svc_src)?
+
+    // Generated/IDE noise that must NOT appear in index, callers, or grep
+    std.sys.write_text("${root}/_ide_helper.php", "<?php\nclass Route { public static function get() {} }\n// HealthController::class\n")?
+    std.sys.write_text("${root}/bootstrap/cache/routes-v7.php", "<?php\n// HealthController::class generated cache\n")?
+    std.sys.write_text("${root}/.cursor/skills/laravel.md", "# Laravel\nRoute::get HealthController ApprovalRequestStep\n")?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    bseek.scanner.prune.save_tier0_pruned(root, scanned)?
+    let _spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+
+    let session = bseek.mcp.server.new_session(root)
+
+    // 1. HealthController finds both route registration (`caller`) and `use` import (`ref`), zero noise from _ide_helper/cache/.cursor
+    let hc = bseek.mcp.server.exec_bseek_symbol(session, "{\"symbol\":\"HealthController\"}")
+    assert !hc.is_error
+    assert hc.text.contains("routes/api.php:4|")
+    assert hc.text.contains("|caller")
+    assert hc.text.contains("routes/api.php:2|")
+    assert !hc.text.contains("_ide_helper.php")
+    assert !hc.text.contains("routes-v7.php")
+    assert !hc.text.contains(".cursor")
+
+    // 2. ApprovalRequestStep picks exact class (not ApprovalRequestStepFactory) and finds `::query()`, `new`, `use`, and type hint
+    let ars = bseek.mcp.server.exec_bseek_symbol(session, "{\"symbol\":\"ApprovalRequestStep\"}")
+    assert !ars.is_error
+    assert ars.text.contains("ApprovalWorkflowService.php:6|")
+    assert ars.text.contains("ApprovalRequestStepFactory.php:4|")
+    assert ars.text.contains("ApprovalWorkflowService.php:5|")
+    assert ars.text.contains("ApprovalWorkflowService.php:2|")
+
+    // 3. bseek_grep for `Route::` skips `_ide_helper.php` and `bootstrap/cache/routes-v7.php`
+    let rg = bseek.mcp.server.exec_bseek_grep(session, "{\"pattern\":\"Route::\",\"ext\":\"php\"}")
+    assert !rg.is_error
+    assert rg.text.contains("routes/api.php:4|")
+    assert !rg.text.contains("_ide_helper.php")
+    assert !rg.text.contains("routes-v7.php")
+  }
+}

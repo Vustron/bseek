@@ -254,6 +254,10 @@ pub fn patch_workspace_in_db(
         continue
       }
       let rel = bseek.store.arena.relative_path(curr_arena, file_id)
+      if bseek.scanner.walk.should_skip_index_path(rel) {
+        fi = fi + 1
+        continue
+      }
       let ph = bseek.store.manifest.hash_str_64(rel)
       let is_unchanged = match slot_map_get(prev_idx_map, ph) {
         .Some(p_slot) => {

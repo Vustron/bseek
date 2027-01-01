@@ -509,7 +509,7 @@ pub fn index_workspace_lexical(
         continue
       }
       let rel = bseek.store.arena.relative_path(arena, file_id)
-      if bseek.store.manifest.is_ignored(rel, ignore_rules) {
+      if bseek.scanner.walk.should_skip_index_path(rel) || bseek.store.manifest.is_ignored(rel, ignore_rules) {
         idx = idx + 1
         continue
       }

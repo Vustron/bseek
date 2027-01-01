@@ -80,7 +80,7 @@ fn is_stop_token(tok: str) -> bool {
 
 /// Minimum cosine similarity in millis (`0..1000`) required for a semantic vector match (suppresses gibberish noise).
 pub fn min_semantic_score() -> u32 {
-  175
+  275
 }
 
 fn count_seen(seen: Vec<str>, tok: str) -> u32 {
@@ -170,7 +170,7 @@ fn accumulate_text_features(mut acc: Vec<i64>, text: str, base_weight: i64) {
       project_feature(mut acc, "w:${tok}", base_weight * 5)
       let concepts = bseek.search.embed.expand_concepts(tok)
       for ck in concepts {
-        project_feature(mut acc, "k:${ck}", base_weight * 6)
+        project_feature(mut acc, "k:${ck}", base_weight * 10)
       }
 
       // Prefix stems capture English & identifier morphology (quant -> quantized/quantization)
@@ -694,7 +694,7 @@ pub fn query_hybrid_with_vec(
   }
   // When BM25 already found exact matches, only supplement RRF with high-confidence semantic hits
   // so exact symbol queries are not padded with unrelated semantic neighbors.
-  let sem_floor: u32 = if is_identifier_query(raw_query) { 340 } else { 255 }
+  let sem_floor: u32 = if is_identifier_query(raw_query) { 360 } else { 300 }
   let sem_ids: Vec<u32> = []
   for h in sem_hits {
     if vec_has_u32(lex_ids, h.chunk_id) || h.score_millis >= sem_floor {

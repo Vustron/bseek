@@ -89,21 +89,7 @@ fn slice_eq(hay: str, start: u64, needle: str) -> bool {
 }
 
 fn to_lower_ascii_str(s: str) -> str {
-  let table = "0123456789abcdefghijklmnopqrstuvwxyz"
-  let out = ""
-  let len = s.len()
-  let i: u64 = 0
-  while i < len {
-    let b = s.byte(i)
-    if b >= 65 && b <= 90 {
-      let idx = (10 + ((b + 32) - 97)).to_u64()
-      out.push(table[idx..(idx + 1)].clone())
-    } else {
-      out.push(s[i..(i + 1)].clone())
-    }
-    i = i + 1
-  }
-  out
+  bseek.scanner.walk.lower_ascii_str(s)
 }
 
 fn count_indent(line: str) -> u32 {
@@ -1043,8 +1029,83 @@ fn is_trivia_for_lang(line: str, lang: u16) -> bool {
   false
 }
 
+fn fill_php_line_code_mask(line: str, mut code_mask: Vec<u8>) {
+  let llen = line.len()
+  let in_sq = false
+  let in_dq = false
+  let in_blk = false
+  let esc = false
+  let i: u64 = 0
+  while i < llen {
+    let b = line.byte(i)
+    let nb = if (i + 1) < llen { line.byte(i + 1) } else { 0 }
+    if in_blk {
+      if b == 42 && nb == 47 {
+        in_blk = false
+        i = i + 2
+        continue
+      }
+      i = i + 1
+      continue
+    }
+    if in_sq {
+      if esc {
+        esc = false
+      } else if b == 92 {
+        esc = true
+      } else if b == 39 {
+        in_sq = false
+      }
+      i = i + 1
+      continue
+    }
+    if in_dq {
+      if esc {
+        esc = false
+      } else if b == 92 {
+        esc = true
+      } else if b == 34 {
+        in_dq = false
+      }
+      i = i + 1
+      continue
+    }
+    if (b == 47 && nb == 47) || (b == 35 && nb != 91) {
+      break
+    }
+    if b == 47 && nb == 42 {
+      in_blk = true
+      i = i + 2
+      continue
+    }
+    if b == 39 {
+      in_sq = true
+      i = i + 1
+      continue
+    }
+    if b == 34 {
+      in_dq = true
+      i = i + 1
+      continue
+    }
+    code_mask[i] = 1
+    i = i + 1
+  }
+}
+
+fn is_preceded_by_new_kw(line: str, ident_start: u64) -> bool {
+  let q = ident_start
+  while q > 0 && (line.byte(q - 1) == 32 || line.byte(q - 1) == 9) {
+    q = q - 1
+  }
+  if q >= 3 && slice_eq(line, q - 3, "new") {
+    return q == 3 || !is_ascii_ident_byte(line.byte(q - 4))
+  }
+  false
+}
+
 /// Checks whether `line` contains a word-bounded reference to `target_ident` outside comments and strings.
-/// Returns `2` when followed by `(` (direct call site), `1` for non-call identifier reference, or `0` if absent.
+/// Returns `2` for call/wiring sites (`ident(`, `ident::`, `new ident`), `1` for `use`/type-hint/other refs, or `0`.
 pub fn scan_line_ident_ref(
   file_name: str,
   line: str,
@@ -1056,31 +1117,36 @@ pub fn scan_line_ident_ref(
     return 0
   }
 
-  let lexer = start_lexer_for_file(file_name, 0)
-  let lsyn = lex_line_syntax(mut lexer, line)
-  if lsyn.all_comment {
-    return 0
-  }
-
   let code_mask: Vec<u8> = []
   let mi: u64 = 0
   while mi < llen {
     code_mask.push(0)
     mi = mi + 1
   }
-  let line_done = false
-  for tok in lsyn.tokens {
-    if !line_done && !tok.is_comment && !tok.is_string {
-      let bi = tok.start
-      while bi < tok.end {
-        let b = line.byte(bi)
-        let nb = if (bi + 1) < tok.end { line.byte(bi + 1) } else { 0 }
-        if b == 47 && nb == 47 {
-          line_done = true
-          break
+
+  let low_fn = to_lower_ascii_str(file_name)
+  if low_fn.ends_with(".php") || low_fn.ends_with(".phtml") {
+    fill_php_line_code_mask(line, mut code_mask)
+  } else {
+    let lexer = start_lexer_for_file(file_name, 0)
+    let lsyn = lex_line_syntax(mut lexer, line)
+    if lsyn.all_comment {
+      return 0
+    }
+    let line_done = false
+    for tok in lsyn.tokens {
+      if !line_done && !tok.is_comment && !tok.is_string {
+        let bi = tok.start
+        while bi < tok.end {
+          let b = line.byte(bi)
+          let nb = if (bi + 1) < tok.end { line.byte(bi + 1) } else { 0 }
+          if b == 47 && nb == 47 {
+            line_done = true
+            break
+          }
+          code_mask[bi] = 1
+          bi = bi + 1
         }
-        code_mask[bi] = 1
-        bi = bi + 1
       }
     }
   }
@@ -1099,6 +1165,12 @@ pub fn scan_line_ident_ref(
           p = p + 1
         }
         if p < llen && line.byte(p) == 40 {
+          return 2
+        }
+        if (p + 1) < llen && line.byte(p) == 58 && line.byte(p + 1) == 58 {
+          return 2
+        }
+        if is_preceded_by_new_kw(line, i) {
           return 2
         }
         best = 1
