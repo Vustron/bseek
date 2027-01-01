@@ -58,18 +58,19 @@ pub fn negotiate_protocol_version(requested: str) -> str {
 /// Returns the MCP initialize result JSON with concise progressive-disclosure instructions.
 pub fn initialize_result_json(protocol_version: str) -> str {
   let instr = bseek.mcp.jsonrpc.json_string(
-    "Use progressive disclosure: 1) bseek_tree for disk/folder map, 2) bseek_query or bseek_symbol for TOON hit handles (c0, c4), 3) bseek_span to read exact source lines on demand."
+    "Use progressive disclosure: 1) bseek_tree for disk/folder map, 2) bseek_query, bseek_symbol (definitions + callers), or bseek_grep (exact line matches) for TOON handles (c0, c4), 3) bseek_span to read verified source lines on demand."
   )
   "{\"protocolVersion\":\"$protocol_version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bseek\",\"version\":\"0.1.0\"},\"instructions\":${instr}}"
 }
 
-/// Returns the concise MCP `tools/list` JSON schema for bseek's 4 progressive-disclosure tools.
+/// Returns the concise MCP `tools/list` JSON schema for bseek's 5 progressive-disclosure tools.
 pub fn tools_list_result_json() -> str {
   let t1 = "{\"name\":\"bseek_tree\",\"description\":\"WizTree-style size-sorted folded directory tree in TOON format.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional root directory (defaults to server workspace)\"},\"depth\":{\"type\":\"integer\",\"description\":\"Max directory depth (default 3)\"},\"top\":{\"type\":\"integer\",\"description\":\"Max entries per directory (default 12)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"},\"rescan\":{\"type\":\"boolean\",\"description\":\"Force Tier-0 rescan before rendering\"}}}}"
-  let t2 = "{\"name\":\"bseek_query\",\"description\":\"Hybrid RRF search fusing BM25 contentless FTS5 + Int8 quantized semantic vectors with extension bitmap pre-filtering and automatic dirty-file sync. Returns TOON rows with chunk handles (c0, c4) and [UNCHANGED] markers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search keywords, identifiers, or conceptual intent\"},\"mode\":{\"type\":\"string\",\"description\":\"Search mode: hybrid (default) | lex | sem\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"ext\":{\"type\":\"string\",\"description\":\"Comma-separated extension/type filter (e.g. blood,md,rs)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max hits (default 15)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"query\"]}}"
-  let t3 = "{\"name\":\"bseek_span\",\"description\":\"Zero-copy disk reader fetching exact line-numbered source slices for chunk handles from bseek_query or bseek_symbol. Deduplicates repeated handles per session unless force=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Chunk handles such as ['c0','c4']\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 1200)\"},\"force\":{\"type\":\"boolean\",\"description\":\"Bypass session [UNCHANGED_IN_CONTEXT] dedup\"}},\"required\":[\"handles\"]}}"
-  let t4 = "{\"name\":\"bseek_symbol\",\"description\":\"Fast AST/declaration symbol outline and same-file neighborhood lookup directly from .bseek/chunks.bin without reading full bodies.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"Symbol name or case-insensitive substring\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"ext\":{\"type\":\"string\",\"description\":\"Optional extension filter (e.g. blood,md)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"symbol\"]}}"
-  "{\"tools\":[${t1},${t2},${t3},${t4}]}"
+  let t2 = "{\"name\":\"bseek_query\",\"description\":\"Hybrid RRF search fusing symbol-boosted BM25 FTS5 + Int8 semantic vectors with exact extension filtering and automatic dirty-file sync. Returns TOON rows with chunk handles (c0, c4) and [UNCHANGED] markers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search keywords, identifiers, or plain-English question\"},\"mode\":{\"type\":\"string\",\"description\":\"Search mode: hybrid (default) | lex | sem\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"ext\":{\"type\":\"string\",\"description\":\"Comma-separated exact extension filter (e.g. php,vue,ts,blood) or group (web,docs,cfg)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max hits (default 15)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"query\"]}}"
+  let t3 = "{\"name\":\"bseek_span\",\"description\":\"Verified disk reader fetching exact line-numbered source slices for chunk handles. Detects modified files on disk, sets isError=true on stale spans, and auto-syncs updated handles.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Chunk handles such as ['c0','c4']\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 1200)\"},\"force\":{\"type\":\"boolean\",\"description\":\"Bypass session [UNCHANGED_IN_CONTEXT] dedup\"}},\"required\":[\"handles\"]}}"
+  let t4 = "{\"name\":\"bseek_symbol\",\"description\":\"Symbol definition, workspace-wide incoming caller lines (caller), outgoing callees, and same-file outline lookup.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"Symbol name or case-insensitive substring\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"ext\":{\"type\":\"string\",\"description\":\"Optional exact extension filter (e.g. php,vue,ts,blood)\"},\"callers_limit\":{\"type\":\"integer\",\"description\":\"Max incoming caller sites across workspace (default 20, 0 to skip)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"symbol\"]}}"
+  let t5 = "{\"name\":\"bseek_grep\",\"description\":\"Exact-line substring or word-bounded identifier search across all UTF-8 workspace files, returning 1-based line numbers and enclosing chunk handles.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Exact text or identifier to match\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"ext\":{\"type\":\"string\",\"description\":\"Optional exact extension filter (e.g. php,vue,ts,blood)\"},\"case_sensitive\":{\"type\":\"boolean\",\"description\":\"Match case exactly (default false)\"},\"word\":{\"type\":\"boolean\",\"description\":\"Require identifier word boundaries (default false)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max matching lines (default 30)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"pattern\"]}}"
+  "{\"tools\":[${t1},${t2},${t3},${t4},${t5}]}"
 }
 
 /// Case-insensitive ASCII substring search (zero stdlib method assumptions).
@@ -148,7 +149,8 @@ pub fn exec_bseek_tree(
   }
 }
 
-/// Executes `bseek_symbol` directly over `.bseek/chunks.bin`, returning matching symbols + same-file outline.
+/// Executes `bseek_symbol` returning definitions (`match`), workspace-wide incoming call sites (`caller`),
+/// same-file neighborhood (`sibling`), and outgoing callees (`# calls(cN): ...`).
 pub fn exec_bseek_symbol(
   session: McpSession,
   args_json: str,
@@ -159,6 +161,7 @@ pub fn exec_bseek_symbol(
   }
   let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
   let ext_filter = bseek.mcp.jsonrpc.get_str_or(args_json, "ext", "")
+  let callers_limit = bseek.mcp.jsonrpc.get_u32_or(args_json, "callers_limit", 20)
   let max_tokens = bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 650)
 
   let arena = match bseek.scanner.walk.load_arena(root) {
@@ -174,8 +177,9 @@ pub fn exec_bseek_symbol(
     .None => return ToolOutput { text: "error: no .bseek/chunks.bin found in '${root}' — run bseek -m scan first", is_error: true },
   }
 
+  let ef = bseek.search.lexical.compile_ext_filter(ext_filter)
   let filter_buckets = bseek.search.lexical.parse_ext_buckets(ext_filter)
-  let use_mask = filter_buckets.len() > 0
+  let use_mask = ef.is_active && filter_buckets.len() > 0 && bseek.search.lexical.bitmaps_populated(bitmaps)
   let mask_words = if use_mask {
     bseek.store.bitmap.union_buckets(bitmaps, filter_buckets)
   } else {
@@ -193,7 +197,8 @@ pub fn exec_bseek_symbol(
       idx = idx + 1
       continue
     }
-    if !use_mask || bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id) {
+    let bucket_ok = !use_mask || bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id)
+    if bucket_ok && bseek.search.lexical.file_matches_ext_filter(arena, rec.span.file_id, ef) {
       let sym = bseek.store.span.chunk_symbol(spans, cid)
       if contains_ascii_ci(sym, query_sym) {
         matched_ids.push(cid)
@@ -223,6 +228,37 @@ pub fn exec_bseek_symbol(
     }
   }
 
+  // Find incoming callers & references across the entire workspace with exact 1-based line numbers.
+  let caller_target = if matched_ids.len() > 0 {
+    let primary_cid = for mcid in matched_ids {
+      if spans.records[mcid.to_u64()].kind_id == 1 || spans.records[mcid.to_u64()].kind_id == 2 {
+        break mcid
+      }
+    } else {
+      matched_ids[0]
+    }
+    bseek.store.span.chunk_symbol(spans, primary_cid)
+  } else {
+    query_sym.clone()
+  }
+
+  let callers = if callers_limit > 0 {
+    bseek.search.refs.find_symbol_callers(root, arena, bitmaps, spans, caller_target, matched_ids, ext_filter, callers_limit)
+  } else {
+    []
+  }
+
+  for ch in callers {
+    let id_col = if ch.has_chunk { "c${ch.chunk_id}" } else { "-" }
+    let rel_tag = if ch.is_call { "caller" } else { "ref" }
+    let row = "${id_col}|${ch.rel_path}:${ch.line_no}|${ch.kind}|${ch.caller_symbol}|${rel_tag}\n"
+    if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(row) > max_tokens {
+      omitted = omitted + 1
+    } else {
+      out.push(row)
+    }
+  }
+
   // Append sibling declarations in the matched file(s) so the agent sees the structural neighborhood.
   let sidx: u64 = 0
   while sidx < spans.records.len() {
@@ -243,9 +279,9 @@ pub fn exec_bseek_symbol(
     sidx = sidx + 1
   }
 
-  if matched_ids.len() == 0 {
+  if matched_ids.len() == 0 && callers.len() == 0 {
     out.push("# no symbols matching '${query_sym}'\n")
-  } else {
+  } else if matched_ids.len() > 0 {
     let target_cid = for mcid in matched_ids {
       if spans.records[mcid.to_u64()].kind_id == 1 {
         break mcid
@@ -296,15 +332,104 @@ pub fn exec_bseek_symbol(
     if omitted > 0 {
       out.push("# +${omitted} more symbols omitted by token_budget=${max_tokens}\n")
     }
+  } else if omitted > 0 {
+    out.push("# +${omitted} more symbols omitted by token_budget=${max_tokens}\n")
   }
   ToolOutput { text: out, is_error: false }
 }
 
-/// Executes `bseek_span` with session-level `[UNCHANGED_IN_CONTEXT]` deduplication.
+/// Executes `bseek_grep` for exact-line text or word-bounded identifier searches across UTF-8 workspace files.
+pub fn exec_bseek_grep(
+  session: McpSession,
+  args_json: str,
+) -> ToolOutput needs { std.sys.Fs } {
+  let pattern = bseek.mcp.jsonrpc.get_str_or(args_json, "pattern", "")
+  if pattern.len() == 0 {
+    return ToolOutput { text: "error: missing required 'pattern' parameter", is_error: true }
+  }
+  let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
+  let ext_filter = bseek.mcp.jsonrpc.get_str_or(args_json, "ext", "")
+  let case_sensitive = bseek.mcp.jsonrpc.get_bool_field(args_json, "case_sensitive")
+  let word_only = bseek.mcp.jsonrpc.get_bool_field(args_json, "word")
+  let limit = bseek.mcp.jsonrpc.get_u32_or(args_json, "limit", 30)
+  let max_tokens = bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 650)
+
+  let arena: bseek.store.arena.FileArena = match bseek.scanner.walk.load_arena(root) {
+    .Some(a) => a,
+    .None => {
+      try {
+        let pruned = bseek.scanner.prune.scan_tree_pruned(root)?
+        pruned.arena
+      } catch {
+        std.sys.IoError { .. } => return ToolOutput { text: "error: unable to scan directory '${root}'", is_error: true },
+      }
+    },
+  }
+  let bitmaps = match bseek.scanner.walk.load_bitmaps(root) {
+    .Some(b) => b,
+    .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
+  }
+  let spans_opt = bseek.store.span.load_spans(root)
+  let opts = bseek.search.refs.GrepOptions {
+    case_sensitive: case_sensitive,
+    word_only: word_only,
+  }
+  let toon = bseek.search.refs.grep_workspace_toon(
+    root,
+    arena,
+    bitmaps,
+    spans_opt,
+    pattern,
+    ext_filter,
+    opts,
+    limit,
+    max_tokens,
+  )
+  ToolOutput { text: toon, is_error: false }
+}
+
+fn find_replacement_handle_hint(
+  root: str,
+  target_rel: str,
+  old_sym: str,
+) -> str needs { std.sys.Fs } {
+  let new_arena = match bseek.scanner.walk.load_arena(root) {
+    .Some(a) => a,
+    .None => return "",
+  }
+  let new_spans = match bseek.store.span.load_spans(root) {
+    .Some(s) => s,
+    .None => return "",
+  }
+  let fallback_hint = ""
+  let i: u64 = 0
+  while i < new_spans.records.len() {
+    let rec = new_spans.records[i]
+    if !bseek.store.incremental.is_tombstone(rec) {
+      let rel = bseek.store.arena.relative_path(new_arena, rec.span.file_id)
+      if rel == target_rel {
+        let cid = i.to_u32()
+        let sym = bseek.store.span.chunk_symbol(new_spans, cid)
+        let end_line = rec.span.start_line + rec.span.line_count - 1
+        let desc = "c${cid} (${rel}:${rec.span.start_line}-${end_line} ${sym})"
+        if old_sym.len() > 0 && sym == old_sym {
+          return "# index auto-synced '${target_rel}' -> updated handle ${desc}\n"
+        }
+        if fallback_hint.len() == 0 {
+          fallback_hint = "# index auto-synced '${target_rel}' -> first live handle ${desc}\n"
+        }
+      }
+    }
+    i = i + 1
+  }
+  fallback_hint
+}
+
+/// Executes `bseek_span` with disk freshness verification, session dedup eviction on edits, and auto-resync hints.
 pub fn exec_bseek_span(
   mut session: McpSession,
   args_json: str,
-) -> ToolOutput needs { std.sys.Fs } {
+) -> ToolOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
   let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
   let max_tokens = bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 1200)
   let force = bseek.mcp.jsonrpc.get_bool_field(args_json, "force")
@@ -331,6 +456,9 @@ pub fn exec_bseek_span(
 
   let out = ""
   let to_fetch: Vec<u32> = []
+  let stale_cids: Vec<u32> = []
+  let stale_rels: Vec<str> = []
+  let stale_syms: Vec<str> = []
   let unresolved = false
 
   for raw in raw_handles {
@@ -340,7 +468,18 @@ pub fn exec_bseek_span(
           out.push("# c${cid}: out of range\n")
           unresolved = true
         } else if bseek.store.incremental.is_tombstone(spans.records[cid.to_u64()]) {
+          prune_seen_chunks(mut session, [cid])
           out.push("# c${cid}: deleted/stale\n")
+          unresolved = true
+        } else if !bseek.store.span.is_chunk_fresh_on_disk(root, arena, spans, cid) {
+          let rec = spans.records[cid.to_u64()]
+          let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+          let sym = bseek.store.span.chunk_symbol(spans, cid)
+          prune_seen_chunks(mut session, [cid])
+          out.push("# c${cid}: stale span — '${rel}' changed on disk since last scan\n")
+          stale_cids.push(cid)
+          stale_rels.push(rel)
+          stale_syms.push(sym)
           unresolved = true
         } else if !force && is_chunk_seen(session, cid) {
           let rec = spans.records[cid.to_u64()]
@@ -361,14 +500,60 @@ pub fn exec_bseek_span(
   if to_fetch.len() > 0 {
     let used = bseek.store.toon.estimate_tokens(out)
     let rem = if max_tokens > used { max_tokens - used } else { 100 }
-    let body = bseek.store.span.fetch_spans_toon(root, arena, spans, to_fetch, rem)
-    out.push(body)
-    for cid in to_fetch {
-      mark_chunk_seen(mut session, cid)
+    let checked = bseek.store.span.fetch_spans_checked(root, arena, spans, to_fetch, rem)
+    out.push(checked.text)
+    if checked.has_error {
+      unresolved = true
+      for fid in checked.stale_files {
+        if fid.to_u64() < arena.nodes.len() {
+          stale_rels.push(bseek.store.arena.relative_path(arena, fid))
+          stale_syms.push("")
+        }
+      }
+      for attempted_cid in to_fetch {
+        if !vec_contains_u32(checked.ok_chunks, attempted_cid) {
+          stale_cids.push(attempted_cid)
+        }
+      }
+      prune_seen_chunks(mut session, stale_cids)
+    }
+    for ok_cid in checked.ok_chunks {
+      mark_chunk_seen(mut session, ok_cid)
     }
   }
 
-  // Any invalid, out-of-range, or stale handle marks the call as an error; spans that did resolve are still returned.
+  // When a full workspace index (`lexical.sqlite`) is present and disk edits invalidated handles,
+  // auto-sync dirty files immediately and emit updated replacement handles.
+  if stale_rels.len() > 0 {
+    let db_path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "lexical.sqlite")
+    if std.sys.Fs.exists(db_path) ?? false {
+      let sync_note = try {
+        let rep = bseek.store.incremental.sync_workspace(root, false)?
+        if rep.mode == "full" || rep.mode == "compact" {
+          session.seen_chunks = []
+        } else if rep.mode == "incremental" {
+          prune_seen_chunks(mut session, rep.dropped_chunk_ids)
+        }
+        ""
+      } catch {
+        std.sys.IoError { .. } => "# auto-sync skipped (disk I/O error)\n",
+        err => "# auto-sync skipped (${err})\n",
+      }
+      if sync_note.len() == 0 {
+        let hi: u64 = 0
+        while hi < stale_rels.len() {
+          let hint = find_replacement_handle_hint(root, stale_rels[hi], stale_syms[hi])
+          if hint.len() > 0 {
+            out.push(hint)
+          }
+          hi = hi + 1
+        }
+      } else {
+        out.push(sync_note)
+      }
+    }
+  }
+
   ToolOutput { text: out, is_error: unresolved }
 }
 
@@ -556,6 +741,7 @@ pub fn handle_line(
       },
       "bseek_span" => exec_bseek_span(mut session, args_json),
       "bseek_symbol" => exec_bseek_symbol(session, args_json),
+      "bseek_grep" => exec_bseek_grep(session, args_json),
       _ => ToolOutput {
         text: "error: unknown tool '${tool_name}' (available: ${format_known_tools()})",
         is_error: true,

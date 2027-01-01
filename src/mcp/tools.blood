@@ -8,5 +8,5 @@ pub fn contentless_fts5_ddl() -> str {
 
 /// Canonical MCP tool names exposed to LLM agents.
 pub fn tool_names() -> Vec<str> {
-  ["bseek_tree", "bseek_query", "bseek_span", "bseek_symbol"]
+  ["bseek_tree", "bseek_query", "bseek_span", "bseek_symbol", "bseek_grep"]
 }

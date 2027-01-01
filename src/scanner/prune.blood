@@ -1,6 +1,6 @@
 namespace bseek.scanner.prune
 
-/// Tier-0 `.gitignore` rule matcher and thin pruned-scan wrapper delegating to `walk.blood`.
+/// Tier-0 nested `.gitignore` rule engine (`*`, `**`, `?`, `!` negation, dir-only, anchored) and pruned-scan wrapper.
 /// Tier-0 scan snapshot produced with `.gitignore` pruning applied during traversal.
 pub struct PrunedScan {
   pub arena: bseek.store.arena.FileArena,
@@ -9,65 +9,268 @@ pub struct PrunedScan {
   pub pruned_bytes: u64,
 }
 
-fn normalize_rule(rule: str) -> str {
-  if rule.starts_with("./") && rule.len() > 2 {
-    return rule[2..rule.len()].clone()
-  }
-  if rule.starts_with("/") && rule.len() > 1 {
-    return rule[1..rule.len()].clone()
-  }
-  rule.clone()
+/// One parsed `.gitignore` pattern scoped to its enclosing `IgnoreLayer.base_dir`.
+pub struct IgnoreRule {
+  pub pattern: str,
+  pub negated: bool,
+  pub dir_only: bool,
+  pub anchored: bool,
 }
 
-/// Returns true if `rel_path` matches a `.gitignore` rule at root, basename, or any nested dir segment.
-pub fn is_path_ignored(rel_path: str, rules: Vec<str>) -> bool {
-  if rules.len() == 0 {
-    return false
+/// All `.gitignore` rules loaded from a single directory (`base_dir == ""` for workspace root).
+pub struct IgnoreLayer {
+  pub base_dir: str,
+  pub rules: Vec<IgnoreRule>,
+}
+
+/// Reusable directory-scoped `.gitignore` stack avoiding per-directory layer clones during recursive traversal.
+pub struct IgnoreStack {
+  pub layers: Vec<IgnoreLayer>,
+  pub active_len: u64,
+}
+
+/// Creates an empty `IgnoreStack`.
+pub fn new_ignore_stack() -> IgnoreStack {
+  IgnoreStack {
+    layers: [],
+    active_len: 0,
   }
-  let norm_rules: Vec<str> = []
-  for r in rules {
-    let nr = normalize_rule(r)
-    if nr.len() > 0 {
-      norm_rules.push(nr)
+}
+
+/// Parses raw `.gitignore` lines for `base_dir` and pushes a layer onto `stack`.
+pub fn push_ignore_layer(mut stack: IgnoreStack, base_dir: str, raw_lines: Vec<str>) {
+  let rules: Vec<IgnoreRule> = []
+  for raw in raw_lines {
+    match parse_ignore_rule(raw) {
+      .Some(r) => rules.push(r),
+      .None => {},
     }
   }
-  if bseek.store.manifest.is_ignored(rel_path, norm_rules) {
-    return true
+  let layer = IgnoreLayer {
+    base_dir: base_dir.clone(),
+    rules: rules,
   }
-  let len = rel_path.len()
-  let seg_start: u64 = 0
+  if stack.active_len < stack.layers.len() {
+    stack.layers[stack.active_len] = layer
+  } else {
+    stack.layers.push(layer)
+  }
+  stack.active_len = stack.active_len + 1
+}
+
+/// Pops the most recently pushed directory `.gitignore` layer in O(1) without reallocating.
+pub fn pop_ignore_layer(mut stack: IgnoreStack) {
+  if stack.active_len > 0 {
+    stack.active_len = stack.active_len - 1
+  }
+}
+
+fn contains_slash(s: str) -> bool {
+  let len = s.len()
   let i: u64 = 0
-  while i <= len {
-    let at_end = i == len
-    if at_end || rel_path.byte(i) == 47 {
-      if i > seg_start {
-        let seg = rel_path[seg_start..i].clone()
-        let dir_rule = "${seg}/"
-        let is_dir_seg = !at_end
-        for rule in norm_rules {
-          if rule.ends_with("/") && rule.len() > 1 {
-            let bare = rule[0..(rule.len() - 1)].clone()
-            if is_dir_seg && (seg == bare || rel_path.starts_with(rule) || dir_rule == rule) {
-              return true
-            }
-          } else if rule.starts_with("**/") && rule.len() > 3 {
-            let tail = rule[3..rule.len()].clone()
-            if rel_path.ends_with(tail) || seg == tail {
-              return true
-            }
-          } else if is_dir_seg && (seg == rule || rel_path == "${rule}/") {
-            return true
-          }
-        }
-      }
-      seg_start = i + 1
+  while i < len {
+    if s.byte(i) == 47 {
+      return true
     }
     i = i + 1
   }
   false
 }
 
-/// Scans `root` with `.gitignore` pruning enforced during the initial Tier-0 directory walk.
+fn parse_ignore_rule(raw_line: str) -> Option<IgnoreRule> {
+  let line = raw_line.trim().clone()
+  if line.len() == 0 || line.starts_with("#") {
+    return .None
+  }
+
+  let negated = false
+  if line.starts_with("!") {
+    negated = true
+    line = line[1..line.len()].trim().clone()
+  }
+  if line.len() == 0 {
+    return .None
+  }
+
+  if line.starts_with("./") && line.len() > 2 {
+    line = line[2..line.len()].clone()
+  }
+
+  let dir_only = false
+  if line.ends_with("/") && line.len() > 1 {
+    dir_only = true
+    line = line[0..(line.len() - 1)].clone()
+  }
+
+  let anchored = false
+  if line.starts_with("/") && line.len() > 1 {
+    anchored = true
+    line = line[1..line.len()].clone()
+  }
+
+  if line.starts_with("**/") && line.len() > 3 {
+    line = line[3..line.len()].clone()
+    anchored = false
+  } else if contains_slash(line) {
+    anchored = true
+  }
+
+  if line.len() == 0 {
+    return .None
+  }
+
+  .Some(IgnoreRule {
+    pattern: line,
+    negated: negated,
+    dir_only: dir_only,
+    anchored: anchored,
+  })
+}
+
+/// Iterative glob matcher supporting `**` (crosses `/`), `*` (single segment, no `/`), and `?` (single non-`/` char).
+fn glob_match_path(pat: str, text: str) -> bool {
+  let plen = pat.len()
+  let tlen = text.len()
+  let pi: u64 = 0
+  let ti: u64 = 0
+  let has_star = false
+  let star_p: u64 = 0
+  let star_t: u64 = 0
+  let star_cross = false
+
+  while ti < tlen {
+    if (pi + 1) < plen && pat.byte(pi) == 42 && pat.byte(pi + 1) == 42 {
+      pi = pi + 2
+      has_star = true
+      star_p = pi
+      star_t = ti
+      star_cross = true
+    } else if pi < plen && pat.byte(pi) == 42 {
+      pi = pi + 1
+      has_star = true
+      star_p = pi
+      star_t = ti
+      star_cross = false
+    } else if pi < plen && ((pat.byte(pi) == 63 && text.byte(ti) != 47) || pat.byte(pi) == text.byte(ti)) {
+      pi = pi + 1
+      ti = ti + 1
+    } else if has_star && (star_cross || text.byte(star_t) != 47) {
+      star_t = star_t + 1
+      ti = star_t
+      pi = star_p
+    } else {
+      return false
+    }
+  }
+
+  while pi < plen && pat.byte(pi) == 42 {
+    pi = pi + 1
+  }
+  pi == plen
+}
+
+fn path_tail(path: str) -> str {
+  let len = path.len()
+  let i = len
+  while i > 0 {
+    i = i - 1
+    if path.byte(i) == 47 {
+      return path[(i + 1)..len].clone()
+    }
+  }
+  path.clone()
+}
+
+fn rule_matches_direct(rule: IgnoreRule, local_path: str, is_dir: bool) -> bool {
+  if rule.dir_only && !is_dir {
+    return false
+  }
+  if rule.anchored {
+    return glob_match_path(rule.pattern, local_path)
+  }
+  glob_match_path(rule.pattern, path_tail(local_path)) || glob_match_path(rule.pattern, local_path)
+}
+
+fn strip_trailing_slash(rel_path: str) -> str {
+  if rel_path.ends_with("/") && rel_path.len() > 1 {
+    return rel_path[0..(rel_path.len() - 1)].clone()
+  }
+  rel_path.clone()
+}
+
+fn match_layer_rules(layer: IgnoreLayer, local: str, is_dir: bool) -> Option<bool> {
+  if local.len() == 0 {
+    return .None
+  }
+  let matched: Option<bool> = .None
+  for r in layer.rules {
+    if rule_matches_direct(r, local, is_dir) {
+      matched = .Some(!r.negated)
+    }
+  }
+  matched
+}
+
+/// Evaluates `rel_path` directly against all active nested `.gitignore` layers in order (last match wins).
+pub fn is_stack_entry_ignored(rel_path: str, is_dir: bool, stack: IgnoreStack) -> bool {
+  if stack.active_len == 0 {
+    return false
+  }
+  let clean = strip_trailing_slash(rel_path)
+  let ignored = false
+
+  let li: u64 = 0
+  while li < stack.active_len {
+    let layer = stack.layers[li]
+    let res: Option<bool> = if layer.base_dir.len() == 0 {
+      match_layer_rules(layer, clean, is_dir)
+    } else if clean.len() > layer.base_dir.len()
+      && clean.starts_with(layer.base_dir)
+      && clean.byte(layer.base_dir.len()) == 47 {
+      let local = clean[(layer.base_dir.len() + 1)..clean.len()]
+      match_layer_rules(layer, local, is_dir)
+    } else {
+      .None
+    }
+    match res {
+      .Some(v) => {
+        ignored = v
+      },
+      .None => {},
+    }
+    li = li + 1
+  }
+  ignored
+}
+
+/// Returns true if `rel_path` (or any of its ancestor directories) is ignored by root-scoped `rules` (including `!` negation).
+pub fn is_path_ignored(rel_path: str, rules: Vec<str>) -> bool {
+  if rules.len() == 0 || rel_path.len() == 0 {
+    return false
+  }
+  let stack = new_ignore_stack()
+  push_ignore_layer(mut stack, "", rules)
+
+  let is_dir = rel_path.ends_with("/")
+  let clean = strip_trailing_slash(rel_path)
+  let len = clean.len()
+  let pos: u64 = 0
+  while pos < len {
+    if clean.byte(pos) == 47 {
+      if pos > 0 {
+        let anc = clean[0..pos].clone()
+        if is_stack_entry_ignored(anc, true, stack) {
+          return true
+        }
+      }
+    }
+    pos = pos + 1
+  }
+
+  is_stack_entry_ignored(clean, is_dir, stack)
+}
+
+/// Scans `root` with nested `.gitignore` pruning enforced during the initial Tier-0 directory walk.
 pub fn scan_tree_pruned(root: str) -> PrunedScan needs { std.sys.Fs } fails { std.sys.IoError } {
   let scanned = bseek.scanner.walk.scan_tree(root)?
   PrunedScan {

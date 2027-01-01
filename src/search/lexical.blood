@@ -1,6 +1,6 @@
 namespace bseek.search.lexical
 
-/// Contentless FTS5 lexical indexing and BM25 search via Blood's `sql` + `sql.sqlite` (`bsqlite`).
+/// Contentless FTS5 lexical indexing, exact extension filtering, and symbol-boosted BM25 search.
 /// Row returned by BM25 FTS5 queries (negative bm25 score: closer to -inf is stronger match).
 @derive(Copy, sql.Row)
 pub struct Bm25Row {
@@ -18,6 +18,15 @@ pub struct FtsMetaRow {
 pub struct SchemaInfo {
   pub native_delete: bool,
   pub detail: str,
+}
+
+/// Compiled extension/category filter combining O(1) `ExtBitmaps` bucket pre-filtering with exact suffix matching.
+pub struct ExtFilter {
+  pub is_active: bool,
+  pub buckets: Vec<u16>,
+  pub group_buckets: Vec<u16>,
+  pub exact_exts: Vec<str>,
+  pub bare_names: Vec<str>,
 }
 
 /// Initializes the fallback contentless FTS5 virtual table (`content=''`, tombstone mode).
@@ -88,6 +97,32 @@ pub fn is_native_delete_enabled() -> bool needs { sql.Db } fails { sql.Error } {
   rows[0].mode == 1
 }
 
+/// Staged FTS5 row buffered in memory so bulk inserts commit in large `sql.tx_write` transactions.
+pub struct PendingFtsRow {
+  pub rowid: i64,
+  pub symbol: str,
+  pub body: str,
+}
+
+/// Inserts a batch of staged FTS5 rows inside a single SQLite write transaction (`sql.tx_write` + `sql.InTx`).
+pub fn flush_fts_batch(rows: Vec<PendingFtsRow>) needs { sql.Db } fails { sql.Error } {
+  if rows.len() == 0 {
+    return
+  }
+  let _written: u64 = sql.tx_write(|mut tx| {
+    let tx_id = sql.Tx.id(tx)
+    provide { sql.InTx(tx_id) } {
+      for row in rows {
+        let _ = sql.exec(
+          "INSERT INTO chunks_fts(rowid, symbol, body) VALUES(?, ?, ?)",
+          [sql.int(row.rowid), sql.text(row.symbol), sql.text(row.body)],
+        )?
+      }
+      rows.len()
+    }
+  })?
+}
+
 /// Deletes `chunk_id` directly from `chunks_fts` when `contentless_delete=1` is active; falls back safely otherwise.
 pub fn delete_chunk_row(chunk_id: u32) -> SchemaInfo needs { sql.Db } fails { sql.Error } {
   if !is_native_delete_enabled()? {
@@ -104,43 +139,262 @@ pub fn delete_chunk_row(chunk_id: u32) -> SchemaInfo needs { sql.Db } fails { sq
   }
 }
 
-/// Sanitizes raw user/LLM query text into a safe FTS5 MATCH query with prefix matching (`term*`).
-pub fn build_fts_query(raw: str) -> str {
-  let out = ""
+/// Summary returned by `delete_chunk_rows_batch` recording deleted count and any fallback error detail.
+pub struct BatchDeleteResult {
+  pub deleted: u32,
+  pub native_delete: bool,
+  pub detail: str,
+}
+
+/// Deletes multiple tombstoned `chunks_fts` rows inside a single `sql.tx_write` transaction when `contentless_delete=1` is active.
+pub fn delete_chunk_rows_batch(chunk_ids: Vec<u32>) -> BatchDeleteResult needs { sql.Db } fails { sql.Error } {
+  if chunk_ids.len() == 0 {
+    return BatchDeleteResult { deleted: 0, native_delete: true, detail: "empty" }
+  }
+  if chunk_ids.len() == 1 {
+    let res = delete_chunk_row(chunk_ids[0])?
+    let cnt: u32 = if res.native_delete { 1 } else { 0 }
+    return BatchDeleteResult { deleted: cnt, native_delete: res.native_delete, detail: res.detail }
+  }
+  if !is_native_delete_enabled()? {
+    return BatchDeleteResult { deleted: 0, native_delete: false, detail: "tombstone" }
+  }
+  try {
+    let deleted: u32 = sql.tx_write(|mut tx| {
+      let tx_id = sql.Tx.id(tx)
+      provide { sql.InTx(tx_id) } {
+        let count: u32 = 0
+        for cid in chunk_ids {
+          let _ = sql.exec(
+            "DELETE FROM chunks_fts WHERE rowid = ?",
+            [sql.int((cid + 1).to_i64())],
+          )?
+          count = count + 1
+        }
+        count
+      }
+    })?
+    BatchDeleteResult { deleted: deleted, native_delete: true, detail: "deleted" }
+  } catch {
+    err => BatchDeleteResult { deleted: 0, native_delete: false, detail: "delete_unsupported (${err})" },
+  }
+}
+
+/// Returns true for conversational / question filler words stripped from multi-word NL queries.
+pub fn is_query_filler_word(low_tok: str) -> bool {
+  if low_tok.len() <= 1 {
+    return true
+  }
+  match low_tok {
+    "an" | "as" | "at" | "be" | "by" | "do" | "he" | "if" | "in" | "is" | "it" => true,
+    "me" | "my" | "no" | "of" | "on" | "or" | "so" | "to" | "up" | "us" | "we" => true,
+    "the" | "and" | "for" | "are" | "was" | "were" | "been" | "being" | "have" | "has" | "had" => true,
+    "does" | "did" | "done" | "will" | "would" | "could" | "should" | "can" | "may" | "might" | "must" => true,
+    "shall" | "what" | "where" | "when" | "which" | "who" | "whom" | "whose" | "why" | "how" => true,
+    "that" | "this" | "these" | "those" | "there" | "here" | "from" | "into" | "onto" | "upon" => true,
+    "with" | "without" | "within" | "about" | "after" | "before" | "during" | "under" | "over" => true,
+    "between" | "through" | "not" | "but" | "also" | "just" | "only" | "very" | "some" | "any" => true,
+    "each" | "every" | "other" | "such" | "than" | "then" | "too" | "happen" | "happens" => true,
+    "happened" | "happening" | "show" | "tell" | "give" | "please" => true,
+    _ => false,
+  }
+}
+
+fn split_alnum_subparts(group: str) -> Vec<str> {
+  let parts: Vec<str> = []
   let cur = ""
-  let len = raw.len()
+  let len = group.len()
   let i: u64 = 0
   while i < len {
-    let b = raw.byte(i)
-    let is_token_char = (b >= 65 && b <= 90)
-      || (b >= 97 && b <= 122)
-      || (b >= 48 && b <= 57)
-    if is_token_char {
-      cur.push(raw[i..(i + 1)].clone())
+    let b = group.byte(i)
+    let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+    if ok {
+      cur.push(group[i..(i + 1)].clone())
     } else if cur.len() > 0 {
-      if out.len() > 0 {
-        out.push(" ")
-      }
-      out.push("${cur}*")
+      parts.push(bseek.scanner.walk.lower_ascii_str(cur))
       cur = ""
     }
     i = i + 1
   }
   if cur.len() > 0 {
-    if out.len() > 0 {
+    parts.push(bseek.scanner.walk.lower_ascii_str(cur))
+  }
+  parts
+}
+
+fn extract_raw_word_groups(raw: str) -> Vec<str> {
+  let groups: Vec<str> = []
+  let cur = ""
+  let len = raw.len()
+  let i: u64 = 0
+  while i < len {
+    let b = raw.byte(i)
+    let is_grp = (b >= 65 && b <= 90)
+      || (b >= 97 && b <= 122)
+      || (b >= 48 && b <= 57)
+      || b == 95
+      || b == 46
+    if is_grp {
+      cur.push(raw[i..(i + 1)].clone())
+    } else if cur.len() > 0 {
+      groups.push(cur)
+      cur = ""
+    }
+    i = i + 1
+  }
+  if cur.len() > 0 {
+    groups.push(cur)
+  }
+  groups
+}
+
+fn format_fts_group_expr(subparts: Vec<str>) -> str {
+  if subparts.len() == 0 {
+    return ""
+  }
+  let expr = ""
+  let i: u64 = 0
+  while i < subparts.len() {
+    if i > 0 {
+      expr.push(" ")
+    }
+    let part = subparts[i].clone()
+    expr.push("${part}*")
+    i = i + 1
+  }
+  expr
+}
+
+fn push_unique_clause(mut xs: Vec<str>, clause: str) {
+  for x in xs {
+    if x == clause {
+      return
+    }
+  }
+  xs.push(clause.clone())
+}
+
+/// Extracts `pkg/bsqlite`-safe FTS5 prefix clauses (`"term*"` or `"part1* part2*"` for `_`/`.` identifiers),
+/// stripping standalone conversational filler words while keeping compound identifier parts intact.
+fn build_fts_clauses(raw: str) -> Vec<str> {
+  let raw_groups = extract_raw_word_groups(raw)
+  let exprs: Vec<str> = []
+  let fallback_exprs: Vec<str> = []
+
+  for grp in raw_groups {
+    let parts = split_alnum_subparts(grp)
+    if parts.len() == 1 {
+      let w = parts[0].clone()
+      let single = "${w}*"
+      if w.len() >= 2 {
+        push_unique_clause(mut fallback_exprs, single)
+      }
+      if !is_query_filler_word(w) {
+        push_unique_clause(mut exprs, single)
+      }
+    } else if parts.len() > 1 {
+      let compound = format_fts_group_expr(parts)
+      if compound.len() > 0 {
+        push_unique_clause(mut exprs, compound)
+        push_unique_clause(mut fallback_exprs, compound)
+      }
+    }
+  }
+
+  if exprs.len() > 0 { exprs } else { fallback_exprs }
+}
+
+/// Sanitizes raw user/LLM query text into space-separated `pkg/bsqlite` FTS5 prefix tokens (`term1* term2*`).
+pub fn build_fts_query(raw: str) -> str {
+  let clauses = build_fts_clauses(raw)
+  let out = ""
+  let i: u64 = 0
+  while i < clauses.len() {
+    if i > 0 {
       out.push(" ")
     }
-    out.push("${cur}*")
+    out.push(clauses[i])
+    i = i + 1
   }
   out
 }
 
-/// Converts a comma-separated extension filter (e.g. "blood,md,rs") into `ExtBitmaps` bucket IDs.
-pub fn parse_ext_buckets(ext_filter: str) -> Vec<u16> {
-  let out: Vec<u16> = []
+fn coord_multiplier(matches: u32) -> f64 {
+  if matches <= 1 {
+    return 1.0
+  }
+  if matches == 2 {
+    return 1.4
+  }
+  if matches == 3 {
+    return 1.8
+  }
+  2.2
+}
+
+fn find_cand_slot(cids: Vec<u32>, target: u32) -> Option<u64> {
+  let i: u64 = 0
+  while i < cids.len() {
+    if cids[i] == target {
+      return .Some(i)
+    }
+    i = i + 1
+  }
+  .None
+}
+
+fn push_unique_u16(mut xs: Vec<u16>, val: u16) {
+  for x in xs {
+    if x == val {
+      return
+    }
+  }
+  xs.push(val)
+}
+
+fn strip_leading_ext_punct(tok: str) -> str {
+  let len = tok.len()
+  let i: u64 = 0
+  while i < len {
+    let b = tok.byte(i)
+    if b == 46 || b == 42 || b == 32 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  tok[i..len].trim().clone()
+}
+
+fn map_group_alias(low_tok: str) -> Option<u16> {
+  match low_tok {
+    "code" | "sys" => .Some(2),
+    "web" => .Some(3),
+    "doc" | "docs" => .Some(4),
+    "cfg" | "config" => .Some(5),
+    "media" | "img" => .Some(6),
+    "bin" | "archive" => .Some(7),
+    _ => .None,
+  }
+}
+
+/// Compiles a comma-separated extension/group filter (e.g. `"ts"`, `".php,vue"`, `"blood,md"`, `"web"`).
+/// Specific extensions (`ts`, `.php`, `vue`) match ONLY those extensions rather than the whole bucket.
+pub fn compile_ext_filter(ext_filter: str) -> ExtFilter {
+  let buckets: Vec<u16> = []
+  let group_buckets: Vec<u16> = []
+  let exact_exts: Vec<str> = []
+  let bare_names: Vec<str> = []
+
   let trimmed = ext_filter.trim()
   if trimmed.len() == 0 {
-    return out
+    return ExtFilter {
+      is_active: false,
+      buckets: buckets,
+      group_buckets: group_buckets,
+      exact_exts: exact_exts,
+      bare_names: bare_names,
+    }
   }
 
   let len = trimmed.len()
@@ -149,32 +403,86 @@ pub fn parse_ext_buckets(ext_filter: str) -> Vec<u16> {
   while i <= len {
     let at_end = i == len
     if at_end || trimmed.byte(i) == 44 {
-      let tok = trimmed[seg_start..i].trim().clone()
-      if tok.len() > 0 {
-        let bucket = map_filter_token(tok)
-        out.push(bucket)
+      let raw_tok = trimmed[seg_start..i].trim().clone()
+      let clean = bseek.scanner.walk.lower_ascii_str(strip_leading_ext_punct(raw_tok))
+      if clean.len() > 0 {
+        match map_group_alias(clean) {
+          .Some(gb) => {
+            push_unique_u16(mut group_buckets, gb)
+            push_unique_u16(mut buckets, gb)
+          },
+          .None => {
+            exact_exts.push(".${clean}")
+            bare_names.push(clean.clone())
+            let probe_bucket = bseek.scanner.walk.classify_ext("probe.${clean}")
+            push_unique_u16(mut buckets, probe_bucket)
+          },
+        }
       }
       seg_start = i + 1
     }
     i = i + 1
   }
-  out
-}
 
-fn map_filter_token(tok: str) -> u16 {
-  match tok {
-    "blood" => 1,
-    "code" | "sys" | "rs" | "c" | "zig" | "go" => 2,
-    "web" | "ts" | "js" | "html" | "css" => 3,
-    "doc" | "docs" | "md" | "pdf" | "txt" => 4,
-    "cfg" | "config" | "sql" | "toml" | "json" | "yaml" => 5,
-    "media" | "img" | "png" | "mp4" => 6,
-    "bin" | "zip" | "archive" => 7,
-    _ => bseek.scanner.walk.classify_ext(".${tok}"),
+  let active = group_buckets.len() > 0 || exact_exts.len() > 0
+  ExtFilter {
+    is_active: active,
+    buckets: buckets,
+    group_buckets: group_buckets,
+    exact_exts: exact_exts,
+    bare_names: bare_names,
   }
 }
 
-/// Walks all text/code nodes in `arena`, chunks them, saves `.bseek/chunks.bin`, and populates contentless FTS5.
+/// Converts a comma-separated extension filter into candidate `ExtBitmaps` bucket IDs for pre-filtering.
+pub fn parse_ext_buckets(ext_filter: str) -> Vec<u16> {
+  let compiled = compile_ext_filter(ext_filter)
+  compiled.buckets
+}
+
+/// Returns true when `bitmaps` has been populated with at least one file bit.
+pub fn bitmaps_populated(bitmaps: bseek.store.bitmap.ExtBitmaps) -> bool {
+  for c in bitmaps.counts {
+    if c > 0 {
+      return true
+    }
+  }
+  false
+}
+
+/// Checks whether `file_id` in `arena` satisfies the exact extension or explicit category filter `ef`.
+pub fn file_matches_ext_filter(
+  arena: bseek.store.arena.FileArena,
+  file_id: u32,
+  ef: ExtFilter,
+) -> bool {
+  if !ef.is_active {
+    return true
+  }
+  if file_id.to_u64() >= arena.nodes.len() {
+    return false
+  }
+  let node = arena.nodes[file_id.to_u64()]
+  for gb in ef.group_buckets {
+    if node.ext_id == gb {
+      return true
+    }
+  }
+  if ef.exact_exts.len() == 0 {
+    return false
+  }
+  let low_name = bseek.scanner.walk.lower_ascii_str(bseek.store.arena.node_name(arena, file_id))
+  let i: u64 = 0
+  while i < ef.exact_exts.len() {
+    if low_name.ends_with(ef.exact_exts[i]) || low_name == ef.bare_names[i] {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+/// Walks all UTF-8 text/code nodes in `arena` (skipping lockfiles and binaries), chunks them, and batch-commits FTS5.
 pub fn index_workspace_lexical(
   root: str,
   arena: bseek.store.arena.FileArena,
@@ -182,25 +490,30 @@ pub fn index_workspace_lexical(
   let _schema = reset_schema()?
   let store = bseek.store.span.new_span_store()
   let ignore_rules = bseek.store.manifest.load_gitignore_rules(root)
+  let pending: Vec<PendingFtsRow> = []
 
   let idx: u64 = 0
   while idx < arena.nodes.len() {
     let node = arena.nodes[idx]
     let is_dir = bseek.store.arena.is_dir_node(node)
     let eligible = !is_dir
-      && bseek.extract.chunker.is_text_bucket(node.ext_id)
+      && bseek.extract.chunker.is_candidate_text_bucket(node.ext_id)
       && node.size_bytes > 0
       && node.size_bytes <= bseek.extract.chunker.max_indexable_bytes()
 
     if eligible {
       let file_id = idx.to_u32()
+      let name = bseek.store.arena.node_name(arena, file_id)
+      if bseek.scanner.walk.should_skip_index_file(name) {
+        idx = idx + 1
+        continue
+      }
       let rel = bseek.store.arena.relative_path(arena, file_id)
       if bseek.store.manifest.is_ignored(rel, ignore_rules) {
         idx = idx + 1
         continue
       }
       let full = bseek.scanner.walk.join_path(root, rel)
-      let name = bseek.store.arena.node_name(arena, file_id)
 
       let buf = std.bytes.Bytes.new()
       let ok = try {
@@ -210,7 +523,7 @@ pub fn index_workspace_lexical(
         std.sys.IoError { .. } => false,
       }
 
-      if ok {
+      if ok && bseek.scanner.walk.is_valid_utf8_text_sample(buf.view_of()) {
         let text = std.text.from_utf8_lossy(buf.view_of())
         let chunks = if node.ext_id == 1 {
           bseek.extract.chunker.chunk_text(file_id, name, text, 60)
@@ -219,21 +532,91 @@ pub fn index_workspace_lexical(
         }
         for ch in chunks {
           let chunk_id = bseek.store.span.push_chunk(mut store, ch.span, ch.kind_id, ch.symbol)
-          let _ = sql.exec(
-            "INSERT INTO chunks_fts(rowid, symbol, body) VALUES(?, ?, ?)",
-            [sql.int((chunk_id + 1).to_i64()), sql.text(ch.symbol), sql.text(ch.body)],
-          )?
+          pending.push(PendingFtsRow {
+            rowid: (chunk_id + 1).to_i64(),
+            symbol: ch.symbol.clone(),
+            body: ch.body.clone(),
+          })
+          if pending.len() >= 1000 {
+            flush_fts_batch(pending)?
+            pending = []
+          }
         }
       }
     }
     idx = idx + 1
   }
 
+  if pending.len() > 0 {
+    flush_fts_batch(pending)?
+  }
+
   bseek.store.span.save_spans(root, store)?
   store
 }
 
-/// Executes a BM25 lexical search over contentless FTS5, filtered by `ExtBitmaps` when `ext_filter` is non-empty.
+fn clone_search_hit(h: bseek.types.SearchHit) -> bseek.types.SearchHit {
+  bseek.types.SearchHit {
+    chunk_id: h.chunk_id,
+    rel_path: h.rel_path.clone(),
+    start_line: h.start_line,
+    end_line: h.end_line,
+    kind: h.kind.clone(),
+    symbol: h.symbol.clone(),
+    score_millis: h.score_millis,
+  }
+}
+
+fn bump_path_hit_count(mut paths: Vec<str>, mut counts: Vec<u32>, rel_path: str) -> u32 {
+  let i: u64 = 0
+  while i < paths.len() {
+    if paths[i] == rel_path {
+      let next = counts[i] + 1
+      counts[i] = next
+      return next
+    }
+    i = i + 1
+  }
+  paths.push(rel_path.clone())
+  counts.push(1)
+  1
+}
+
+/// Applies two-pass per-file hit diversity: caps each file at 2 primary hits (3 when `limit < 6`)
+/// so one large file cannot monopolize all top slots, then backfills remaining slots if fewer distinct files match.
+pub fn diversify_hits(hits: Vec<bseek.types.SearchHit>, limit: u32) -> Vec<bseek.types.SearchHit> {
+  if limit == 0 || hits.len() == 0 {
+    return []
+  }
+  let max_per_file: u32 = if limit >= 6 { 2 } else { 3 }
+  let out: Vec<bseek.types.SearchHit> = []
+  let overflow: Vec<u64> = []
+  let seen_paths: Vec<str> = []
+  let seen_counts: Vec<u32> = []
+
+  let i: u64 = 0
+  while i < hits.len() && out.len().to_u32() < limit {
+    let seen = bump_path_hit_count(mut seen_paths, mut seen_counts, hits[i].rel_path)
+    if seen <= max_per_file {
+      out.push(clone_search_hit(hits[i]))
+    } else {
+      overflow.push(i)
+    }
+    i = i + 1
+  }
+
+  let oi: u64 = 0
+  while oi < overflow.len() && out.len().to_u32() < limit {
+    let idx = overflow[oi]
+    out.push(clone_search_hit(hits[idx]))
+    oi = oi + 1
+  }
+  out
+}
+
+/// Executes a symbol-boosted BM25 lexical search over contentless FTS5 with exact extension filtering.
+/// Uses direct conjunctive matching for single terms / compound identifiers, and per-clause BM25 union
+/// for multi-word natural-language queries (avoiding boolean `OR`/`(...)` syntax unsupported by `pkg/bsqlite`).
 pub fn query_lexical(
   raw_query: str,
   arena: bseek.store.arena.FileArena,
@@ -243,12 +626,17 @@ pub fn query_lexical(
   limit: u32,
 ) -> Vec<bseek.types.SearchHit> needs { sql.Db } fails { sql.Error } {
   let fts_q = build_fts_query(raw_query)
-  if fts_q.len() == 0 {
+  if fts_q.len() == 0 || limit == 0 {
+    return []
+  }
+  let clauses = build_fts_clauses(raw_query)
+  if clauses.len() == 0 {
     return []
   }
 
+  let ef = compile_ext_filter(ext_filter)
   let filter_buckets = parse_ext_buckets(ext_filter)
-  let use_mask = filter_buckets.len() > 0
+  let use_mask = ef.is_active && filter_buckets.len() > 0 && bitmaps_populated(bitmaps)
   let single_bucket = filter_buckets.len() == 1
   let mask_words = if use_mask && !single_bucket {
     bseek.store.bitmap.union_buckets(bitmaps, filter_buckets)
@@ -256,56 +644,134 @@ pub fn query_lexical(
     []
   }
 
-  // Over-fetch past both extension-filtered rows and any tombstoned slots awaiting compaction.
   let tombstones: u32 = 0
   for rec in spans.records {
     if bseek.store.incremental.is_tombstone(rec) {
       tombstones = tombstones + 1
     }
   }
-  let base_fetch = if use_mask { limit * 6 } else { limit * 2 }
+  let base_fetch = if ef.is_active { limit * 12 } else { limit * 6 }
   let fetch_limit: i64 = (base_fetch + tombstones).to_i64()
 
-  let rows: Vec<Bm25Row> = sql.query_as(
-    "SELECT rowid AS chunk_id, bm25(chunks_fts) AS rank_score FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank_score LIMIT ?",
-    [sql.text(fts_q), sql.int(fetch_limit)],
-  )?
+  let cand_cids: Vec<u32> = []
+  let cand_mags: Vec<f64> = []
+  let cand_matches: Vec<u32> = []
 
-  let hits: Vec<bseek.types.SearchHit> = []
-  for row in rows {
-    if hits.len().to_u32() >= limit {
-      break
-    }
-    if row.chunk_id <= 0 {
-      continue
-    }
-    let cid = (row.chunk_id - 1).to_u32()
-    if cid.to_u64() >= spans.records.len() {
-      continue
-    }
-    let rec = spans.records[cid.to_u64()]
-    if bseek.store.incremental.is_tombstone(rec) {
-      continue
-    }
-    if use_mask {
-      let matched = if single_bucket {
-        bseek.store.bitmap.has_bit(bitmaps, filter_buckets[0], rec.span.file_id)
-      } else {
-        bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id)
-      }
-      if !matched {
+  let max_clauses: u64 = if clauses.len() == 1 {
+    1
+  } else if clauses.len() > 8 {
+    8
+  } else {
+    clauses.len()
+  }
+
+  let ci: u64 = 0
+  while ci < max_clauses {
+    let rows: Vec<Bm25Row> = sql.query_as(
+      "SELECT rowid AS chunk_id, bm25(chunks_fts, 8.0, 1.0) AS rank_score FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank_score LIMIT ?",
+      [sql.text(clauses[ci]), sql.int(fetch_limit)],
+    )?
+
+    for row in rows {
+      if row.chunk_id <= 0 {
         continue
       }
-    }
+      let cid = (row.chunk_id - 1).to_u32()
+      if cid.to_u64() >= spans.records.len() {
+        continue
+      }
+      let rec = spans.records[cid.to_u64()]
+      if bseek.store.incremental.is_tombstone(rec) {
+        continue
+      }
+      if use_mask {
+        let matched = if single_bucket {
+          bseek.store.bitmap.has_bit(bitmaps, filter_buckets[0], rec.span.file_id)
+        } else {
+          bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id)
+        }
+        if !matched {
+          continue
+        }
+      }
+      if !file_matches_ext_filter(arena, rec.span.file_id, ef) {
+        continue
+      }
 
+      let mag = if row.rank_score < 0.0 { -row.rank_score } else { row.rank_score }
+      match find_cand_slot(cand_cids, cid) {
+        .Some(slot) => {
+          cand_mags[slot] = cand_mags[slot] + mag
+          cand_matches[slot] = cand_matches[slot] + 1
+        },
+        .None => {
+          cand_cids.push(cid)
+          cand_mags.push(mag)
+          cand_matches.push(1)
+        },
+      }
+    }
+    ci = ci + 1
+  }
+
+  if cand_cids.len() == 0 {
+    return []
+  }
+
+  // Apply multi-term coordination boost when multiple query clauses match the same chunk.
+  let k: u64 = 0
+  while k < cand_cids.len() {
+    cand_mags[k] = cand_mags[k] * coord_multiplier(cand_matches[k])
+    k = k + 1
+  }
+
+  // Selection-sort top `limit * 4` candidates descending so per-file diversity can surface distinct files.
+  let pool_target = (limit * 4).to_u64()
+  let want = if pool_target < cand_cids.len() { pool_target } else { cand_cids.len() }
+  let si: u64 = 0
+  while si < want {
+    let best = si
+    let sj = si + 1
+    while sj < cand_cids.len() {
+      if cand_mags[sj] > cand_mags[best] {
+        best = sj
+      }
+      sj = sj + 1
+    }
+    if best != si {
+      let tmp_cid = cand_cids[si]
+      cand_cids[si] = cand_cids[best]
+      cand_cids[best] = tmp_cid
+
+      let tmp_mag = cand_mags[si]
+      cand_mags[si] = cand_mags[best]
+      cand_mags[best] = tmp_mag
+
+      let tmp_m = cand_matches[si]
+      cand_matches[si] = cand_matches[best]
+      cand_matches[best] = tmp_m
+    }
+    si = si + 1
+  }
+
+  let hits: Vec<bseek.types.SearchHit> = []
+  let top_mag = cand_mags[0]
+  let hi: u64 = 0
+  while hi < want {
+    if hi > 0 && max_clauses >= 2 && cand_matches[hi] == 1 && top_mag > 0.0 && (cand_mags[hi] * 100.0) < (top_mag * 35.0) {
+      hi = hi + 1
+      continue
+    }
+    let cid = cand_cids[hi]
+    let rec = spans.records[cid.to_u64()]
     let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
     let sym = bseek.store.span.chunk_symbol(spans, cid)
     let kind = bseek.extract.chunker.kind_label(rec.kind_id)
     let end_line = rec.span.start_line + rec.span.line_count - 1
 
-    let mag = if row.rank_score < 0.0 { -row.rank_score } else { row.rank_score }
-    let norm = ((mag / (mag + 2.0)) * 1000.0).to_u64().to_u32()
-    let score_millis = if norm == 0 { 1 } else { norm }
+    let mag = cand_mags[hi]
+    let norm = ((mag / (mag + 3.0)) * 1000.0).to_u64().to_u32()
+    let score_millis = if norm == 0 { 1 } else if norm > 1000 { 1000 } else { norm }
 
     hits.push(bseek.types.SearchHit {
       chunk_id: cid,
@@ -316,6 +782,7 @@ pub fn query_lexical(
       symbol: sym,
       score_millis: score_millis,
     })
+    hi = hi + 1
   }
-  hits
+  diversify_hits(hits, limit)
 }

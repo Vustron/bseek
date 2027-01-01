@@ -12,6 +12,11 @@ pub fn is_text_bucket(ext_id: u16) -> bool {
   ext_id >= 1 && ext_id <= 5
 }
 
+/// Returns true if `ext_id` is either a known text bucket (`1..5`) or an unclassified file (`0`) eligible for UTF-8 sniffing.
+pub fn is_candidate_text_bucket(ext_id: u16) -> bool {
+  ext_id == 0 || is_text_bucket(ext_id)
+}
+
 /// Ephemeral chunk passed to contentless FTS5 during indexing; `body` is never persisted.
 pub struct ExtractedChunk {
   pub span: bseek.types.ChunkSpan,
@@ -36,21 +41,25 @@ pub fn detect_boundary(line: str) -> Option<(u16, str)> {
   detect_brace_boundary(line)
 }
 
-/// Classifies a source file into parser modes: 0=brace code, 1=markdown, 2=sql, 3=toml/ini, 4=python.
+/// Classifies a source file into parser modes: 0=brace code, 1=markdown, 2=sql, 3=toml/ini, 4=python, 5=vue/svelte/astro SFC.
 fn detect_lang(file_name: str, ext_id: u16) -> u16 {
-  if file_name.ends_with(".md") || file_name.ends_with(".markdown") || file_name.ends_with(".mdx") {
+  let low = to_lower_ascii_str(file_name)
+  if low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdx") {
     return 1
   }
-  if file_name.ends_with(".sql") {
+  if low.ends_with(".sql") {
     return 2
   }
-  if file_name.ends_with(".toml") || file_name.ends_with(".ini") || file_name.ends_with(".cfg") {
+  if low.ends_with(".toml") || low.ends_with(".ini") || low.ends_with(".cfg") || low.ends_with(".conf") {
     return 3
   }
-  if file_name.ends_with(".py") || file_name.ends_with(".pyw") {
+  if low.ends_with(".py") || low.ends_with(".pyw") || low.ends_with(".pyi") {
     return 4
   }
-  if ext_id == 4 && file_name.ends_with(".MD") {
+  if low.ends_with(".vue") || low.ends_with(".svelte") || low.ends_with(".astro") {
+    return 5
+  }
+  if ext_id == 4 && low.ends_with(".rst") {
     return 1
   }
   0
@@ -237,7 +246,176 @@ fn is_valid_type_decl(after: str) -> bool {
   rest.starts_with("=") || rest.starts_with("<") || rest.starts_with("{") || rest.starts_with("struct")
 }
 
-/// Parses structural boundaries for brace-delimited languages (Blood, Rust, Go, C, Zig, TS, JS).
+/// Strips leading visibility/OOP modifiers (PHP, C#, Dart, Java, Kotlin, TS, Rust, Blood).
+fn strip_decl_modifiers(s: str) -> str {
+  let cur = s.trim().clone()
+  let mods = [
+    "public ", "protected ", "private ", "internal ",
+    "static ", "abstract ", "final ", "readonly ",
+    "override ", "virtual ", "sealed ", "partial ",
+    "extern ", "unsafe ", "export ", "default ",
+    "pub ", "const ", "async ", "suspend ",
+  ]
+  let changed = true
+  while changed {
+    changed = false
+    for m in mods {
+      if cur.starts_with(m) {
+        cur = cur[m.len()..cur.len()].trim().clone()
+        changed = true
+        break
+      }
+    }
+  }
+  cur
+}
+
+fn take_namespace_ident(s: str) -> str {
+  let len = s.len()
+  let i: u64 = 0
+  while i < len {
+    let b = s.byte(i)
+    if !is_ascii_ident_or_dot(b) && b != 92 {
+      break
+    }
+    i = i + 1
+  }
+  if i == 0 {
+    return "anon"
+  }
+  s[0..i].clone()
+}
+
+fn is_typed_oop_file(low_name: str) -> bool {
+  low_name.ends_with(".cs")
+    || low_name.ends_with(".csx")
+    || low_name.ends_with(".dart")
+    || low_name.ends_with(".java")
+    || low_name.ends_with(".cpp")
+    || low_name.ends_with(".hpp")
+    || low_name.ends_with(".cc")
+    || low_name.ends_with(".c")
+    || low_name.ends_with(".h")
+}
+
+fn is_non_method_control_word(name: str) -> bool {
+  match name {
+    "if" | "else" | "for" | "foreach" | "while" | "do" | "switch" | "case" | "catch" => true,
+    "using" | "lock" | "fixed" | "when" | "match" | "provide" | "try" | "return" | "throw" => true,
+    "await" | "yield" | "new" | "assert" | "super" | "this" | "base" | "sizeof" | "typeof" => true,
+    "nameof" | "default" | "where" | "select" => true,
+    _ => false,
+  }
+}
+
+/// Detects C#/Dart/Java/C++ typed-return method & constructor declarations (`public async Task<User> GetAsync(int id) {`).
+fn detect_typed_method_boundary(trimmed: str) -> Option<(u16, str)> {
+  if !trimmed.ends_with("{") && !trimmed.ends_with("=>") && !trimmed.ends_with("async {") {
+    return .None
+  }
+  let p_open: u64 = match find_substring_from(trimmed, "(", 0) {
+    .Some(idx) => idx,
+    .None => return .None,
+  }
+  if p_open == 0 {
+    return .None
+  }
+  let prefix = trimmed[0..p_open].trim()
+  let plen = prefix.len()
+  let pi: u64 = 0
+  while pi < plen {
+    let pb = prefix.byte(pi)
+    if pb == 61 || pb == 59 {
+      return .None
+    }
+    pi = pi + 1
+  }
+
+  if prefix.starts_with("factory ") {
+    let fac_name = take_ident_prefix(prefix[8..plen].trim())
+    if fac_name != "anon" {
+      return .Some((1, fac_name))
+    }
+  }
+
+  let rest = strip_decl_modifiers(prefix)
+  let saw_mod = rest.len() < plen
+  if rest.len() == 0 {
+    return .None
+  }
+
+  let end = rest.len()
+  if rest.byte(end - 1) == 62 {
+    let gdepth: u32 = 0
+    let k = end
+    while k > 0 {
+      k = k - 1
+      let gb = rest.byte(k)
+      if gb == 62 {
+        gdepth = gdepth + 1
+      } else if gb == 60 {
+        if gdepth > 0 {
+          gdepth = gdepth - 1
+        }
+        if gdepth == 0 {
+          end = k
+          break
+        }
+      }
+    }
+  }
+
+  while end > 0 && rest.byte(end - 1) == 32 {
+    end = end - 1
+  }
+  let start = end
+  while start > 0 && is_ascii_ident_or_dot(rest.byte(start - 1)) {
+    start = start - 1
+  }
+  if start >= end {
+    return .None
+  }
+  let raw_name = rest[start..end].clone()
+  if is_non_method_control_word(raw_name) {
+    return .None
+  }
+  let fb = raw_name.byte(0)
+  if fb >= 48 && fb <= 57 {
+    return .None
+  }
+  let before_name = rest[0..start].trim()
+  if before_name.len() == 0 && !saw_mod {
+    return .None
+  }
+  if is_non_method_control_word(before_name) {
+    return .None
+  }
+  .Some((1, raw_name))
+}
+
+/// Detects top-level `<template>`, `<script>`, and `<style>` section boundaries in `.vue`/`.svelte`/`.astro` SFCs.
+fn detect_sfc_section_tag(trimmed: str) -> Option<(u16, str)> {
+  let low = to_lower_ascii_str(trimmed)
+  if low.starts_with("<template") && (low.len() == 9 || low.byte(9) == 62 || low.byte(9) == 32) {
+    return .Some((3, "template"))
+  }
+  if low.starts_with("<script") && (low.len() == 7 || low.byte(7) == 62 || low.byte(7) == 32) {
+    let is_setup = match find_substring_from(low, "setup", 7) {
+      .Some(_) => true,
+      .None => false,
+    }
+    if is_setup {
+      return .Some((3, "script:setup"))
+    }
+    return .Some((3, "script"))
+  }
+  if low.starts_with("<style") && (low.len() == 6 || low.byte(6) == 62 || low.byte(6) == 32) {
+    return .Some((3, "style"))
+  }
+  .None
+}
+
+/// Parses structural boundaries for brace-delimited languages (Blood, Rust, Go, C/C++, Zig, TS/JS, PHP, C#, Dart, Java, Kotlin).
 fn detect_brace_boundary(line: str) -> Option<(u16, str)> {
   let trimmed = line.trim()
   if trimmed.len() == 0 {
@@ -256,22 +434,29 @@ fn detect_brace_boundary(line: str) -> Option<(u16, str)> {
     }
   }
 
-  // Function declarations (kind=1)
-  if trimmed.starts_with("pub async fn ")
-    || trimmed.starts_with("pub const fn ")
-    || trimmed.starts_with("pub fn ")
-    || trimmed.starts_with("async fn ")
-    || trimmed.starts_with("const fn ")
-    || trimmed.starts_with("fn ")
-    || trimmed.starts_with("export default function ")
-    || trimmed.starts_with("export async function ")
-    || trimmed.starts_with("export function ")
-    || trimmed.starts_with("async function ")
-    || trimmed.starts_with("function ")
-    || trimmed.starts_with("func ")
-    || trimmed.starts_with("async def ")
-    || trimmed.starts_with("def ") {
-    return .Some((1, extract_ident_after_keyword(trimmed)))
+  let core = strip_decl_modifiers(trimmed)
+
+  // Function declarations (kind=1): Blood, Rust, Go, TS/JS, PHP (`public function`), Kotlin (`suspend fun`), Python
+  if core.starts_with("fn ") {
+    return .Some((1, take_ident_prefix(core[3..core.len()].trim())))
+  }
+  if core.starts_with("function ") {
+    let fn_after = core[9..core.len()].trim().clone()
+    let fn_clean = if fn_after.starts_with("&") {
+      fn_after[1..fn_after.len()].trim().clone()
+    } else {
+      fn_after
+    }
+    return .Some((1, take_ident_prefix(fn_clean)))
+  }
+  if core.starts_with("func ") {
+    return .Some((1, take_ident_prefix(core[5..core.len()].trim())))
+  }
+  if core.starts_with("fun ") {
+    return .Some((1, take_ident_prefix(core[4..core.len()].trim())))
+  }
+  if core.starts_with("def ") {
+    return .Some((1, take_ident_prefix(core[4..core.len()].trim())))
   }
 
   match parse_arrow_fn(trimmed) {
@@ -284,44 +469,49 @@ fn detect_brace_boundary(line: str) -> Option<(u16, str)> {
     return .Some((2, parse_impl_target(trimmed)))
   }
 
-  if trimmed.starts_with("pub type ") {
-    let after = trimmed[9..trimmed.len()].trim()
-    if is_valid_type_decl(after) {
-      return .Some((2, take_ident_prefix(after)))
-    }
-  } else if trimmed.starts_with("export type ") {
-    let after = trimmed[12..trimmed.len()].trim()
-    if is_valid_type_decl(after) {
-      return .Some((2, take_ident_prefix(after)))
-    }
-  } else if trimmed.starts_with("type ") {
-    let after = trimmed[5..trimmed.len()].trim()
+  if core.starts_with("type ") {
+    let after = core[5..core.len()].trim()
     if is_valid_type_decl(after) {
       return .Some((2, take_ident_prefix(after)))
     }
   }
 
-  if trimmed.starts_with("pub struct ")
-    || trimmed.starts_with("struct ")
-    || trimmed.starts_with("pub enum ")
-    || trimmed.starts_with("enum ")
-    || trimmed.starts_with("pub trait ")
-    || trimmed.starts_with("trait ")
-    || trimmed.starts_with("export default class ")
-    || trimmed.starts_with("export class ")
-    || trimmed.starts_with("class ")
-    || trimmed.starts_with("export interface ")
-    || trimmed.starts_with("interface ") {
-    return .Some((2, extract_ident_after_keyword(trimmed)))
+  if core.starts_with("struct ") {
+    return .Some((2, take_ident_prefix(core[7..core.len()].trim())))
+  }
+  if core.starts_with("enum ") {
+    return .Some((2, take_ident_prefix(core[5..core.len()].trim())))
+  }
+  if core.starts_with("trait ") {
+    return .Some((2, take_ident_prefix(core[6..core.len()].trim())))
+  }
+  if core.starts_with("class ") {
+    return .Some((2, take_ident_prefix(core[6..core.len()].trim())))
+  }
+  if core.starts_with("interface ") {
+    return .Some((2, take_ident_prefix(core[10..core.len()].trim())))
+  }
+  if core.starts_with("record ") {
+    return .Some((2, take_ident_prefix(core[7..core.len()].trim())))
+  }
+  if core.starts_with("mixin ") {
+    return .Some((2, take_ident_prefix(core[6..core.len()].trim())))
+  }
+  if core.starts_with("extension ") {
+    return .Some((2, take_ident_prefix(core[10..core.len()].trim())))
   }
 
-  // Module / namespace declarations (kind=3)
-  if trimmed.starts_with("namespace ")
-    || trimmed.starts_with("module ")
-    || trimmed.starts_with("package ") {
-    return .Some((3, extract_ident_after_keyword(trimmed)))
+  // Module / namespace declarations (kind=3), including PHP `namespace App\Http;` and C# `namespace App.Api;`
+  if core.starts_with("namespace ") {
+    return .Some((3, take_namespace_ident(core[10..core.len()].trim())))
   }
-  if (trimmed.starts_with("pub mod ") || trimmed.starts_with("mod ")) && !trimmed.ends_with(";") {
+  if core.starts_with("module ") {
+    return .Some((3, take_namespace_ident(core[7..core.len()].trim())))
+  }
+  if core.starts_with("package ") {
+    return .Some((3, take_namespace_ident(core[8..core.len()].trim())))
+  }
+  if core.starts_with("mod ") && !trimmed.ends_with(";") {
     return .Some((3, extract_ident_after_keyword(trimmed)))
   }
 
@@ -439,14 +629,16 @@ fn is_scope_opener(trimmed: str, lang: u16) -> bool {
   if lang == 4 {
     return trimmed.starts_with("class ")
   }
-  trimmed.starts_with("impl ")
-    || trimmed.starts_with("export default class ")
-    || trimmed.starts_with("export class ")
-    || trimmed.starts_with("class ")
-    || trimmed.starts_with("export interface ")
-    || trimmed.starts_with("interface ")
-    || trimmed.starts_with("pub trait ")
-    || trimmed.starts_with("trait ")
+  if trimmed.starts_with("impl ") {
+    return true
+  }
+  let core = strip_decl_modifiers(trimmed)
+  core.starts_with("class ")
+    || core.starts_with("interface ")
+    || core.starts_with("trait ")
+    || core.starts_with("record ")
+    || core.starts_with("mixin ")
+    || core.starts_with("extension ")
 }
 
 fn is_method_like(kind: u16, sym: str) -> bool {
@@ -493,9 +685,37 @@ struct LineSyntax {
   all_comment: bool,
 }
 
-fn syntax_candidates_for_file(file_name: str, ext_id: u16) -> Vec<str> {
+fn syntax_candidates_for_file(raw_file_name: str, ext_id: u16) -> Vec<str> {
+  let file_name = to_lower_ascii_str(raw_file_name)
   if file_name.ends_with(".blood") {
     return ["blood"]
+  }
+  if file_name.ends_with(".php") || file_name.ends_with(".phtml") {
+    return ["php", "c"]
+  }
+  if file_name.ends_with(".vue") || file_name.ends_with(".svelte") || file_name.ends_with(".astro") {
+    return ["vue", "html", "ts", "js"]
+  }
+  if file_name.ends_with(".cs") || file_name.ends_with(".csx") {
+    return ["csharp", "cs", "c"]
+  }
+  if file_name.ends_with(".dart") {
+    return ["dart", "java", "js"]
+  }
+  if file_name.ends_with(".java") {
+    return ["java", "c"]
+  }
+  if file_name.ends_with(".kt") || file_name.ends_with(".kts") {
+    return ["kotlin", "kt", "java"]
+  }
+  if file_name.ends_with(".rb") || file_name.ends_with(".rake") {
+    return ["ruby", "rb"]
+  }
+  if file_name.ends_with(".swift") {
+    return ["swift", "c"]
+  }
+  if file_name.ends_with(".sh") || file_name.ends_with(".bash") || file_name.ends_with(".zsh") {
+    return ["bash", "sh"]
   }
   if file_name.ends_with(".rs") {
     return ["rust", "rs"]
@@ -823,6 +1043,74 @@ fn is_trivia_for_lang(line: str, lang: u16) -> bool {
   false
 }
 
+/// Checks whether `line` contains a word-bounded reference to `target_ident` outside comments and strings.
+/// Returns `2` when followed by `(` (direct call site), `1` for non-call identifier reference, or `0` if absent.
+pub fn scan_line_ident_ref(
+  file_name: str,
+  line: str,
+  target_ident: str,
+) -> u8 {
+  let tlen = target_ident.len()
+  let llen = line.len()
+  if tlen == 0 || tlen > llen {
+    return 0
+  }
+
+  let lexer = start_lexer_for_file(file_name, 0)
+  let lsyn = lex_line_syntax(mut lexer, line)
+  if lsyn.all_comment {
+    return 0
+  }
+
+  let code_mask: Vec<u8> = []
+  let mi: u64 = 0
+  while mi < llen {
+    code_mask.push(0)
+    mi = mi + 1
+  }
+  let line_done = false
+  for tok in lsyn.tokens {
+    if !line_done && !tok.is_comment && !tok.is_string {
+      let bi = tok.start
+      while bi < tok.end {
+        let b = line.byte(bi)
+        let nb = if (bi + 1) < tok.end { line.byte(bi + 1) } else { 0 }
+        if b == 47 && nb == 47 {
+          line_done = true
+          break
+        }
+        code_mask[bi] = 1
+        bi = bi + 1
+      }
+    }
+  }
+
+  let best: u8 = 0
+  let max_start = llen - tlen
+  let i: u64 = 0
+  while i <= max_start {
+    if code_mask[i] == 1 && slice_eq(line, i, target_ident) {
+      let prev_ok = i == 0 || !is_ascii_ident_byte(line.byte(i - 1))
+      let end = i + tlen
+      let next_ok = end == llen || !is_ascii_ident_byte(line.byte(end))
+      if prev_ok && next_ok {
+        let p = end
+        while p < llen && (line.byte(p) == 32 || line.byte(p) == 9) {
+          p = p + 1
+        }
+        if p < llen && line.byte(p) == 40 {
+          return 2
+        }
+        best = 1
+      }
+      i = end
+    } else {
+      i = i + 1
+    }
+  }
+  best
+}
+
 /// Splits UTF-8 file text using default brace-delimited structural rules (backward-compatible entry).
 pub fn chunk_text(
   file_id: u32,
@@ -849,6 +1137,8 @@ pub fn chunk_text_for_ext(
   }
 
   let lang = detect_lang(file_name, ext_id)
+  let low_file_name = to_lower_ascii_str(file_name)
+  let typed_oop = is_typed_oop_file(low_file_name)
   let lexer = start_lexer_for_file(file_name, ext_id)
   let cur_start_byte: u64 = 0
   let cur_start_line: u16 = 1
@@ -862,6 +1152,7 @@ pub fn chunk_text_for_ext(
   let pending_doc_lines: u16 = 0
 
   let in_fence = false
+  let in_sfc_script = false
   let in_block_comment = false
   let in_py_doc = false
   let brace_depth: u32 = 0
@@ -953,12 +1244,62 @@ pub fn chunk_text_for_ext(
           },
         }
       }
+    } else if lang == 5 {
+      // Vue / Svelte / Astro Single-File Components: split <template>, <script>, <style> and parse script declarations.
+      let low_trim = to_lower_ascii_str(trimmed)
+      match detect_sfc_section_tag(trimmed) {
+        .Some((sk, ssym)) => {
+          in_sfc_script = ssym.starts_with("script") && !low_trim.ends_with("/>")
+          brace_depth = 0
+          scopes = ScopeStack { names: [], levels: [] }
+          boundary = .Some((sk, ssym))
+        },
+        .None => {
+          if low_trim.starts_with("</script>") {
+            in_sfc_script = false
+            brace_depth = 0
+            scopes = ScopeStack { names: [], levels: [] }
+          } else if in_sfc_script {
+            if block_comment_before || lsyn.all_comment || line_starts_block_comment(trimmed) {
+              line_is_trivia = true
+            } else if !lsyn.starts_in_string {
+              match detect_boundary(line) {
+                .Some((k, sym)) => {
+                  if is_scope_opener(trimmed, 0) {
+                    scopes.names.push(sym.clone())
+                    scopes.levels.push(prev_brace_depth + 1)
+                    boundary = .Some((k, sym))
+                  } else if scopes.names.len() > 0 && is_method_like(k, sym) && prev_brace_depth >= scopes.levels[scopes.levels.len() - 1] {
+                    let parent_idx = scopes.names.len() - 1
+                    let parent_name = scopes.names[parent_idx].clone()
+                    boundary = .Some((k, "${parent_name}.${sym}"))
+                  } else {
+                    boundary = .Some((k, sym))
+                  }
+                },
+                .None => {
+                  line_is_trivia = is_trivia_for_lang(line, 0)
+                },
+              }
+            }
+            let scan = scan_brace_syntax(line, lsyn, brace_depth, in_block_comment)
+            brace_depth = scan.depth
+            min_close_depth = scan.min_close_depth
+            saw_close = scan.saw_close
+            in_block_comment = scan.in_block
+          }
+        },
+      }
     } else {
-      // Brace-delimited code (Blood, Rust, Go, C, Zig, TS, JS) backed by pkg/syntax.
+      // Brace-delimited code (Blood, Rust, Go, C/C++, Zig, TS/JS, PHP, C#, Dart, Java, Kotlin) backed by pkg/syntax.
       if block_comment_before || lsyn.all_comment || line_starts_block_comment(trimmed) {
         line_is_trivia = true
       } else if !lsyn.starts_in_string {
-        match detect_boundary(line) {
+        let detected: Option<(u16, str)> = match detect_boundary(line) {
+          .Some(hit) => .Some(hit),
+          .None => if typed_oop { detect_typed_method_boundary(trimmed) } else { .None },
+        }
+        match detected {
           .Some((k, sym)) => {
             if is_scope_opener(trimmed, lang) {
               scopes.names.push(sym.clone())
@@ -1073,7 +1414,7 @@ pub fn chunk_text_for_ext(
       },
     }
 
-    if lang == 0 && saw_close {
+    if (lang == 0 || (lang == 5 && in_sfc_script)) && saw_close {
       pop_scopes_above(mut scopes, min_close_depth)
     }
 

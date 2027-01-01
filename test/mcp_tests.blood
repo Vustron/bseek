@@ -1,11 +1,12 @@
 /// MCP registry, JSON-RPC 2.0 framing, stdio server lifecycle, and session dedup tests.
 namespace bseek.tests.mcp
 
-test "exposes four progressive-disclosure mcp tools" {
+test "exposes five progressive-disclosure mcp tools including bseek_grep" {
   let names = bseek.mcp.tools.tool_names()
-  assert names.len() == 4
+  assert names.len() == 5
   assert names[0] == "bseek_tree"
   assert names[1] == "bseek_query"
+  assert names[4] == "bseek_grep"
 }
 
 test "jsonrpc parses tool call request, arrays, numbers, and escapes strings" {

@@ -180,37 +180,144 @@ pub fn load_spans(root: str) -> Option<SpanStore> needs { std.sys.Fs } {
   decode_spans(buf.view_of())
 }
 
-/// Reads exact byte offsets for one or more chunk IDs directly from disk, formatted with line numbers.
-pub fn fetch_spans_toon(
+/// Outcome of a disk-verified span fetch (`has_error` flags out-of-range, deleted, unreadable, or modified-file handles).
+pub struct SpanFetchResult {
+  pub text: str,
+  pub has_error: bool,
+  pub stale_files: Vec<u32>,
+  pub ok_chunks: Vec<u32>,
+}
+
+fn push_unique_fid(mut xs: Vec<u32>, fid: u32) {
+  for x in xs {
+    if x == fid {
+      return
+    }
+  }
+  xs.push(fid)
+}
+
+fn bare_symbol_token(sym: str) -> str {
+  let len = sym.len()
+  let end = if sym.ends_with("+") && len > 1 { len - 1 } else { len }
+  let i = end
+  while i > 0 {
+    i = i - 1
+    let b = sym.byte(i)
+    if b == 46 || b == 92 || b == 58 {
+      return sym[(i + 1)..end].clone()
+    }
+  }
+  sym[0..end].clone()
+}
+
+fn count_newlines_before(raw: [u8], pos: u64) -> u64 {
+  let lines: u64 = 0
+  let i: u64 = 0
+  while i < pos {
+    if raw[i] == 10 {
+      lines = lines + 1
+    }
+    i = i + 1
+  }
+  lines
+}
+
+fn count_lines_in_range(raw: [u8], start: u64, end: u64) -> u64 {
+  if start >= end {
+    return 0
+  }
+  let lines: u64 = 0
+  let i = start
+  while i < end {
+    if raw[i] == 10 {
+      lines = lines + 1
+    }
+    i = i + 1
+  }
+  if raw[end - 1] != 10 {
+    lines = lines + 1
+  }
+  lines
+}
+
+/// Verifies via `Fs.stat` that `chunk_id`'s underlying file still has the indexed `size_bytes` and `mtime_unix`.
+pub fn is_chunk_fresh_on_disk(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  store: SpanStore,
+  chunk_id: u32,
+) -> bool needs { std.sys.Fs } {
+  if chunk_id.to_u64() >= store.records.len() {
+    return false
+  }
+  let rec = store.records[chunk_id.to_u64()]
+  if bseek.store.incremental.is_tombstone(rec) {
+    return false
+  }
+  let fid = rec.span.file_id
+  if fid.to_u64() >= arena.nodes.len() {
+    return false
+  }
+  let node = arena.nodes[fid.to_u64()]
+  let rel = bseek.store.arena.relative_path(arena, fid)
+  let full = bseek.scanner.walk.join_path(root, rel)
+  let st = std.sys.Fs.stat(full) ?? { return false }
+  if st.len != node.size_bytes {
+    return false
+  }
+  let mtime_sec = st.modified.ns / 1000000000
+  if node.mtime_unix != 0 && mtime_sec != node.mtime_unix {
+    return false
+  }
+  true
+}
+
+/// Reads exact byte offsets from disk while verifying file `stat`, line-boundary alignment, line numbers, and symbol presence.
+pub fn fetch_spans_checked(
   root: str,
   arena: bseek.store.arena.FileArena,
   store: SpanStore,
   chunk_ids: Vec<u32>,
   max_tokens: u32,
-) -> str needs { std.sys.Fs } {
+) -> SpanFetchResult needs { std.sys.Fs } {
   let out = ""
+  let has_error = false
+  let stale_files: Vec<u32> = []
+  let ok_chunks: Vec<u32> = []
+
   for cid in chunk_ids {
     if cid.to_u64() >= store.records.len() {
       out.push("# c${cid}: out of range\n")
+      has_error = true
       continue
     }
     let rec = store.records[cid.to_u64()]
     if bseek.store.incremental.is_tombstone(rec) {
       out.push("# c${cid}: deleted/stale\n")
+      has_error = true
       continue
     }
-    let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+    let fid = rec.span.file_id
+    if fid.to_u64() >= arena.nodes.len() {
+      out.push("# c${cid}: invalid file_id\n")
+      has_error = true
+      continue
+    }
+
+    let node = arena.nodes[fid.to_u64()]
+    let rel = bseek.store.arena.relative_path(arena, fid)
     let full = bseek.scanner.walk.join_path(root, rel)
     let sym = chunk_symbol(store, cid)
     let kind = bseek.extract.chunker.kind_label(rec.kind_id)
     let end_line = rec.span.start_line + rec.span.line_count - 1
 
-    let header = "--- c${cid}|${rel}:${rec.span.start_line}-${end_line}|${kind}|${sym} ---\n"
-    if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(header) > max_tokens {
-      out.push("# truncated by token_budget=${max_tokens}\n")
-      break
+    if !is_chunk_fresh_on_disk(root, arena, store, cid) {
+      out.push("# c${cid}: stale span — '${rel}' changed on disk since last scan\n")
+      has_error = true
+      push_unique_fid(mut stale_files, fid)
+      continue
     }
-    out.push(header)
 
     let buf = std.bytes.Bytes.new()
     let read_ok = try {
@@ -220,23 +327,77 @@ pub fn fetch_spans_toon(
       std.sys.IoError { .. } => false,
     }
     if !read_ok {
-      out.push("# [unreadable on disk]\n")
+      out.push("# c${cid}: unreadable on disk ('${rel}')\n")
+      has_error = true
       continue
     }
 
     let raw = buf.view_of()
     let s = rec.span.start_byte.to_u64()
-    let e = if rec.span.end_byte.to_u64() <= raw.len() { rec.span.end_byte.to_u64() } else { raw.len() }
-    if s >= e {
-      out.push("# [stale byte span — rerun bseek -m scan]\n")
+    let e = rec.span.end_byte.to_u64()
+    let bounds_ok = raw.len() == node.size_bytes
+      && s < e
+      && e <= raw.len()
+      && (s == 0 || raw[s - 1] == 10)
+      && (e == raw.len() || raw[e - 1] == 10)
+
+    if !bounds_ok {
+      out.push("# c${cid}: stale byte span — '${rel}' modified on disk\n")
+      has_error = true
+      push_unique_fid(mut stale_files, fid)
+      continue
+    }
+
+    let actual_start_line = count_newlines_before(raw, s) + 1
+    let actual_line_count = count_lines_in_range(raw, s, e)
+    if actual_start_line != rec.span.start_line.to_u64() || actual_line_count != rec.span.line_count.to_u64() {
+      out.push("# c${cid}: stale line alignment — '${rel}' modified on disk\n")
+      has_error = true
+      push_unique_fid(mut stale_files, fid)
       continue
     }
 
     let body = std.text.from_utf8_lossy(raw[s..e])
+    if rec.kind_id >= 1 && rec.kind_id <= 4 && !sym.ends_with("+") {
+      let bare = bare_symbol_token(sym)
+      if bare.len() >= 2 && bare != "anon" && !bseek.mcp.server.contains_ascii_ci(body, bare) {
+        out.push("# c${cid}: stale declaration — '${sym}' moved or renamed in '${rel}'\n")
+        has_error = true
+        push_unique_fid(mut stale_files, fid)
+        continue
+      }
+    }
+
+    let header = "--- c${cid}|${rel}:${rec.span.start_line}-${end_line}|${kind}|${sym} ---\n"
+    if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(header) > max_tokens {
+      out.push("# truncated by token_budget=${max_tokens}\n")
+      break
+    }
+    out.push(header)
+
     let numbered = prefix_line_numbers(body, rec.span.start_line, max_tokens - bseek.store.toon.estimate_tokens(out))
     out.push(numbered)
+    ok_chunks.push(cid)
   }
-  out
+
+  SpanFetchResult {
+    text: out,
+    has_error: has_error,
+    stale_files: stale_files,
+    ok_chunks: ok_chunks,
+  }
+}
+
+/// Reads exact byte offsets for one or more chunk IDs directly from disk, formatted with line numbers.
+pub fn fetch_spans_toon(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  store: SpanStore,
+  chunk_ids: Vec<u32>,
+  max_tokens: u32,
+) -> str needs { std.sys.Fs } {
+  let checked = fetch_spans_checked(root, arena, store, chunk_ids, max_tokens)
+  checked.text
 }
 
 fn prefix_line_numbers(body: str, start_line: u16, remaining_tokens: u32) -> str {

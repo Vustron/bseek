@@ -155,7 +155,7 @@ pub fn expand_concepts(tok: str) -> Vec<str> {
     "embed" | "embedding" | "embeddings" | "vector" | "vectors" | "semantic" | "dense" | "quantize" | "quantized" | "quantization" | "int8" | "cosine" | "similarity" | "ollama" | "onnx" | "gguf" | "nomic" | "bge" => {
       out.push("c_embed")
     },
-    "sync" | "incremental" | "dirty" | "manifest" | "fingerprint" | "mtime" | "delta" | "patch" | "tombstone" | "tombstones" | "stale" | "refresh" => {
+    "sync" | "incremental" | "dirty" | "manifest" | "fingerprint" | "mtime" | "delta" | "patch" | "tombstone" | "tombstones" | "stale" | "refresh" | "index" | "indexed" | "indexing" | "reindex" | "outdated" | "changed" | "modified" => {
       out.push("c_sync")
     },
     "error" | "errors" | "fail" | "failure" | "invalid" | "missing" | "report" => {

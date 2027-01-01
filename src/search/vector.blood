@@ -74,8 +74,13 @@ fn is_stop_token(tok: str) -> bool {
     "this" | "that" | "not" | "are" | "was" | "has" | "have" | "can" | "will" | "all" => true,
     "one" | "two" | "per" | "its" | "via" | "when" | "only" | "also" | "then" | "than" => true,
     "each" | "more" | "used" | "using" | "returns" => true,
-    _ => false,
+    _ => bseek.search.lexical.is_query_filler_word(tok),
   }
+}
+
+/// Minimum cosine similarity in millis (`0..1000`) required for a semantic vector match (suppresses gibberish noise).
+pub fn min_semantic_score() -> u32 {
+  175
 }
 
 fn count_seen(seen: Vec<str>, tok: str) -> u32 {
@@ -515,8 +520,9 @@ pub fn query_semantic_with_vec(
     return []
   }
 
+  let ef = bseek.search.lexical.compile_ext_filter(ext_filter)
   let filter_buckets = bseek.search.lexical.parse_ext_buckets(ext_filter)
-  let use_mask = filter_buckets.len() > 0
+  let use_mask = ef.is_active && filter_buckets.len() > 0 && bseek.search.lexical.bitmaps_populated(bitmaps)
   let mask_words = if use_mask {
     bseek.store.bitmap.union_buckets(bitmaps, filter_buckets)
   } else {
@@ -525,7 +531,8 @@ pub fn query_semantic_with_vec(
 
   let top_ids: Vec<u32> = []
   let top_scores: Vec<u32> = []
-  let max_keep = limit.to_u64()
+  let max_keep = (limit * 4).to_u64()
+  let min_sc = min_semantic_score()
 
   let total = if vectors.chunk_count.to_u64() < spans.records.len() {
     vectors.chunk_count.to_u64()
@@ -540,9 +547,10 @@ pub fn query_semantic_with_vec(
       cid = cid + 1
       continue
     }
-    if !use_mask || bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id) {
+    let bucket_ok = !use_mask || bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id)
+    if bucket_ok && bseek.search.lexical.file_matches_ext_filter(arena, rec.span.file_id, ef) {
       let sc = score_chunk_i8(q_vec, q_norm_sq, vectors, cid)
-      if sc >= 50 {
+      if sc >= min_sc {
         insert_top_k(mut top_ids, mut top_scores, cid.to_u32(), sc, max_keep)
       }
     }
@@ -550,8 +558,12 @@ pub fn query_semantic_with_vec(
   }
 
   let hits: Vec<bseek.types.SearchHit> = []
+  let best_sc: u32 = if top_scores.len() > 0 { top_scores[0] } else { 0 }
   let i: u64 = 0
   while i < top_ids.len() {
+    if best_sc > 0 && (top_scores[i] * 100) < (best_sc * 50) {
+      break
+    }
     let id = top_ids[i]
     let rec = spans.records[id.to_u64()]
     let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
@@ -569,7 +581,7 @@ pub fn query_semantic_with_vec(
     })
     i = i + 1
   }
-  hits
+  bseek.search.lexical.diversify_hits(hits, limit)
 }
 
 /// Executes pure Int8 semantic vector search pre-filtered by `ExtBitmaps`.
@@ -670,27 +682,36 @@ pub fn query_hybrid_with_vec(
   let sem_hits = run_semantic_branch(raw_query, q_vec_opt, arena, bitmaps, spans, vectors, ext_filter, pool_limit)
 
   if sem_hits.len() == 0 {
-    return truncate_hits(lex_hits, limit)
+    return bseek.search.lexical.diversify_hits(lex_hits, limit)
   }
   if lex_hits.len() == 0 {
-    return truncate_hits(sem_hits, limit)
+    return bseek.search.lexical.diversify_hits(sem_hits, limit)
   }
 
   let lex_ids: Vec<u32> = []
   for h in lex_hits {
     lex_ids.push(h.chunk_id)
   }
+  // When BM25 already found exact matches, only supplement RRF with high-confidence semantic hits
+  // so exact symbol queries are not padded with unrelated semantic neighbors.
+  let sem_floor: u32 = if is_identifier_query(raw_query) { 340 } else { 255 }
   let sem_ids: Vec<u32> = []
   for h in sem_hits {
-    sem_ids.push(h.chunk_id)
+    if vec_has_u32(lex_ids, h.chunk_id) || h.score_millis >= sem_floor {
+      sem_ids.push(h.chunk_id)
+    }
+  }
+  if sem_ids.len() == 0 {
+    return bseek.search.lexical.diversify_hits(lex_hits, limit)
   }
 
   let fused_ids = bseek.search.rrf.fuse_rankings(lex_ids, sem_ids)
   let out: Vec<bseek.types.SearchHit> = []
   let max_rrf = bseek.search.rrf.rrf_term_score(0, 60) * 2
+  let pool_cap = limit * 3
 
   for cid in fused_ids {
-    if out.len().to_u32() >= limit {
+    if out.len().to_u32() >= pool_cap {
       break
     }
     if cid.to_u64() >= spans.records.len() {
@@ -716,7 +737,7 @@ pub fn query_hybrid_with_vec(
       score_millis: score_millis,
     })
   }
-  out
+  bseek.search.lexical.diversify_hits(out, limit)
 }
 
 /// Runs unified retrieval: "lex" (BM25 only), "sem" (Int8 vectors only), or "hybrid" (RRF fusion).
@@ -732,6 +753,36 @@ pub fn query_hybrid(
 ) -> Vec<bseek.types.SearchHit> needs { sql.Db } fails { sql.Error } {
   let no_vec: Option<Vec<i64>> = .None
   query_hybrid_with_vec(raw_query, no_vec, mode, arena, bitmaps, spans, vectors, ext_filter, limit)?
+}
+
+fn vec_has_u32(xs: Vec<u32>, target: u32) -> bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+fn is_identifier_query(raw: str) -> bool {
+  let trimmed = raw.trim()
+  let len = trimmed.len()
+  if len == 0 {
+    return false
+  }
+  let saw_sep = false
+  let i: u64 = 0
+  while i < len {
+    let b = trimmed.byte(i)
+    if b == 32 || b == 9 {
+      return false
+    }
+    if b == 95 || b == 46 || (b >= 65 && b <= 90 && i > 0) {
+      saw_sep = true
+    }
+    i = i + 1
+  }
+  saw_sep || len >= 6
 }
 
 fn lookup_rrf_score(cid: u32, lex_ids: Vec<u32>, sem_ids: Vec<u32>) -> u32 {
@@ -755,21 +806,3 @@ fn lookup_rrf_score(cid: u32, lex_ids: Vec<u32>, sem_ids: Vec<u32>) -> u32 {
   total
 }
 
-fn truncate_hits(hits: Vec<bseek.types.SearchHit>, limit: u32) -> Vec<bseek.types.SearchHit> {
-  let out: Vec<bseek.types.SearchHit> = []
-  for h in hits {
-    if out.len().to_u32() >= limit {
-      break
-    }
-    out.push(bseek.types.SearchHit {
-      chunk_id: h.chunk_id,
-      rel_path: h.rel_path.clone(),
-      start_line: h.start_line,
-      end_line: h.end_line,
-      kind: h.kind.clone(),
-      symbol: h.symbol.clone(),
-      score_millis: h.score_millis,
-    })
-  }
-  out
-}

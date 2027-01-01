@@ -1,6 +1,6 @@
 namespace bseek.scanner.walk
 
-/// Recursive Tier-0 filesystem crawler with extension classification and `.bseek/` persistence.
+/// Recursive Tier-0 filesystem crawler with extension classification, UTF-8 sniffing, and `.bseek/` persistence.
 /// Combined output of a Tier-0 scan.
 pub struct ScanResult {
   pub arena: bseek.store.arena.FileArena,
@@ -15,26 +15,194 @@ struct WalkStats {
   pruned_bytes: u64,
 }
 
-/// Returns true for cache/build directories skipped during default scans.
+/// Lowercases ASCII letters in a filename or extension token.
+pub fn lower_ascii_str(s: str) -> str {
+  let table = "0123456789abcdefghijklmnopqrstuvwxyz"
+  let out = ""
+  let len = s.len()
+  let i: u64 = 0
+  while i < len {
+    let b = s.byte(i)
+    if b >= 65 && b <= 90 {
+      let idx = (10 + ((b + 32) - 97)).to_u64()
+      out.push(table[idx..(idx + 1)].clone())
+    } else {
+      out.push(s[i..(i + 1)].clone())
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// Returns true for cache/build/IDE directories skipped during default scans.
 pub fn should_skip_dir(name: str) -> bool {
   match name {
     ".git" | ".blood" | ".bseek" | "node_modules" | "target" | "dist" | "__pycache__" | ".venv" => true,
+    ".next" | ".nuxt" | ".svelte-kit" | ".dart_tool" | ".idea" | ".vs" => true,
     _ => false,
   }
 }
 
-/// Maps file extensions to compact `u16` bitmap bucket IDs.
-/// 1: Blood, 2: Systems (rs/c/cpp/zig/go), 3: Web (ts/js/html/css),
-/// 4: Docs (md/pdf/txt/epub), 5: Data/Config (sql/toml/json/yaml),
-/// 6: Media/Images, 7: Archives/Binaries, 0: Other.
+/// Returns true for lockfiles, minified bundles, source maps, and VCS/OS metadata excluded from text search indexing.
+pub fn should_skip_index_file(name: str) -> bool {
+  let low = lower_ascii_str(name)
+  match low {
+    "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "packages.lock.json" => true,
+    "go.sum" | ".gitignore" | ".gitattributes" | ".ds_store" | "thumbs.db" => true,
+    _ => {
+      if low.ends_with(".lock")
+        || low.ends_with(".lockb")
+        || low.ends_with(".min.js")
+        || low.ends_with(".min.mjs")
+        || low.ends_with(".min.css")
+        || low.ends_with(".bundle.js")
+        || low.ends_with(".js.map")
+        || low.ends_with(".css.map")
+        || low.ends_with(".ts.map") {
+        return true
+      }
+      false
+    },
+  }
+}
+
+/// Inspects up to the first 4,096 bytes of a file to confirm NUL-free valid UTF-8 text.
+pub fn is_valid_utf8_text_sample(raw: [u8]) -> bool {
+  let total = raw.len()
+  if total == 0 {
+    return false
+  }
+  let limit = if total > 4096 { 4096 } else { total }
+  let truncated = total > limit
+  let i: u64 = 0
+
+  while i < limit {
+    let b0 = raw[i]
+    if b0 == 0 {
+      return false
+    }
+    if b0 < 128 {
+      if b0 < 32 && b0 != 9 && b0 != 10 && b0 != 12 && b0 != 13 {
+        return false
+      }
+      i = i + 1
+    } else if b0 >= 194 && b0 <= 223 {
+      if (i + 1) >= limit {
+        return truncated
+      }
+      let b1 = raw[i + 1]
+      if b1 < 128 || b1 > 191 {
+        return false
+      }
+      i = i + 2
+    } else if b0 >= 224 && b0 <= 239 {
+      if (i + 2) >= limit {
+        return truncated
+      }
+      let b1 = raw[i + 1]
+      let b2 = raw[i + 2]
+      if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 {
+        return false
+      }
+      if (b0 == 224 && b1 < 160) || (b0 == 237 && b1 > 159) {
+        return false
+      }
+      i = i + 3
+    } else if b0 >= 240 && b0 <= 244 {
+      if (i + 3) >= limit {
+        return truncated
+      }
+      let b1 = raw[i + 1]
+      let b2 = raw[i + 2]
+      let b3 = raw[i + 3]
+      if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 {
+        return false
+      }
+      if (b0 == 240 && b1 < 144) || (b0 == 244 && b1 > 143) {
+        return false
+      }
+      i = i + 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+/// Maps file extensions (case-insensitively) to compact `u16` bitmap bucket IDs.
+/// 1: Blood, 2: Backend/Systems/App (rs/c/cpp/zig/go/py/php/cs/dart/java/kt/rb/swift/sh),
+/// 3: Web/UI (ts/js/vue/svelte/astro/html/css/scss/twig/erb), 4: Docs (md/txt/rst/adoc/csv),
+/// 5: Data/Config/Schema (sql/toml/json/yaml/xml/ini/graphql/proto/tf), 6: Media/Images/Fonts,
+/// 7: Archives/Binaries/Compiled/PDF, 0: Other (sniffed for UTF-8 text during indexing).
 pub fn classify_ext(name: str) -> u16 {
-  if name.ends_with(".blood") { return 1 }
-  if name.ends_with(".rs") || name.ends_with(".c") || name.ends_with(".h") || name.ends_with(".cpp") || name.ends_with(".zig") || name.ends_with(".go") { return 2 }
-  if name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".js") || name.ends_with(".jsx") || name.ends_with(".html") || name.ends_with(".css") { return 3 }
-  if name.ends_with(".md") || name.ends_with(".pdf") || name.ends_with(".txt") || name.ends_with(".epub") { return 4 }
-  if name.ends_with(".sql") || name.ends_with(".toml") || name.ends_with(".json") || name.ends_with(".yaml") || name.ends_with(".yml") { return 5 }
-  if name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".webp") || name.ends_with(".mp4") { return 6 }
-  if name.ends_with(".zip") || name.ends_with(".tar") || name.ends_with(".gz") || name.ends_with(".zst") { return 7 }
+  let low = lower_ascii_str(name)
+  if low.ends_with(".blood") { return 1 }
+
+  if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp")
+    || low.ends_with(".gif") || low.ends_with(".bmp") || low.ends_with(".ico") || low.ends_with(".svg")
+    || low.ends_with(".avif") || low.ends_with(".tiff") || low.ends_with(".mp4") || low.ends_with(".mov")
+    || low.ends_with(".avi") || low.ends_with(".mkv") || low.ends_with(".webm") || low.ends_with(".mp3")
+    || low.ends_with(".wav") || low.ends_with(".ogg") || low.ends_with(".flac") || low.ends_with(".woff")
+    || low.ends_with(".woff2") || low.ends_with(".ttf") || low.ends_with(".otf") || low.ends_with(".eot") {
+    return 6
+  }
+
+  if low.ends_with(".zip") || low.ends_with(".tar") || low.ends_with(".gz") || low.ends_with(".tgz")
+    || low.ends_with(".bz2") || low.ends_with(".xz") || low.ends_with(".zst") || low.ends_with(".7z")
+    || low.ends_with(".rar") || low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".so")
+    || low.ends_with(".dylib") || low.ends_with(".a") || low.ends_with(".lib") || low.ends_with(".o")
+    || low.ends_with(".obj") || low.ends_with(".pdb") || low.ends_with(".wasm") || low.ends_with(".pyc")
+    || low.ends_with(".pyo") || low.ends_with(".class") || low.ends_with(".jar") || low.ends_with(".war")
+    || low.ends_with(".bin") || low.ends_with(".dat") || low.ends_with(".db") || low.ends_with(".sqlite")
+    || low.ends_with(".sqlite3") || low.ends_with(".i8") || low.ends_with(".mmap") || low.ends_with(".pdf")
+    || low.ends_with(".epub") || low.ends_with(".doc") || low.ends_with(".docx") || low.ends_with(".xls")
+    || low.ends_with(".xlsx") || low.ends_with(".ppt") || low.ends_with(".pptx") {
+    return 7
+  }
+
+  if low.ends_with(".rs") || low.ends_with(".c") || low.ends_with(".h") || low.ends_with(".cpp")
+    || low.ends_with(".hpp") || low.ends_with(".cc") || low.ends_with(".cxx") || low.ends_with(".hh")
+    || low.ends_with(".zig") || low.ends_with(".go") || low.ends_with(".py") || low.ends_with(".pyw")
+    || low.ends_with(".pyi") || low.ends_with(".php") || low.ends_with(".phtml") || low.ends_with(".cs")
+    || low.ends_with(".csx") || low.ends_with(".dart") || low.ends_with(".java") || low.ends_with(".kt")
+    || low.ends_with(".kts") || low.ends_with(".groovy") || low.ends_with(".scala") || low.ends_with(".rb")
+    || low.ends_with(".rake") || low.ends_with(".swift") || low.ends_with(".m") || low.ends_with(".mm")
+    || low.ends_with(".lua") || low.ends_with(".pl") || low.ends_with(".pm") || low.ends_with(".ex")
+    || low.ends_with(".exs") || low.ends_with(".erl") || low.ends_with(".hs") || low.ends_with(".ml")
+    || low.ends_with(".mli") || low.ends_with(".fs") || low.ends_with(".fsx") || low.ends_with(".clj")
+    || low.ends_with(".r") || low.ends_with(".jl") || low.ends_with(".sol") || low.ends_with(".sh")
+    || low.ends_with(".bash") || low.ends_with(".zsh") || low.ends_with(".fish") || low.ends_with(".ps1")
+    || low.ends_with(".psm1") || low.ends_with(".bat") || low.ends_with(".cmd") {
+    return 2
+  }
+
+  if low.ends_with(".ts") || low.ends_with(".tsx") || low.ends_with(".mts") || low.ends_with(".cts")
+    || low.ends_with(".js") || low.ends_with(".jsx") || low.ends_with(".mjs") || low.ends_with(".cjs")
+    || low.ends_with(".vue") || low.ends_with(".svelte") || low.ends_with(".astro") || low.ends_with(".html")
+    || low.ends_with(".htm") || low.ends_with(".twig") || low.ends_with(".ejs") || low.ends_with(".hbs")
+    || low.ends_with(".mustache") || low.ends_with(".erb") || low.ends_with(".liquid") || low.ends_with(".css")
+    || low.ends_with(".scss") || low.ends_with(".sass") || low.ends_with(".less") || low.ends_with(".styl") {
+    return 3
+  }
+
+  if low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdx") || low.ends_with(".txt")
+    || low.ends_with(".rst") || low.ends_with(".adoc") || low.ends_with(".org") || low.ends_with(".tex")
+    || low.ends_with(".csv") || low.ends_with(".tsv") {
+    return 4
+  }
+
+  if low.ends_with(".sql") || low.ends_with(".toml") || low.ends_with(".json") || low.ends_with(".jsonc")
+    || low.ends_with(".json5") || low.ends_with(".yaml") || low.ends_with(".yml") || low.ends_with(".xml")
+    || low.ends_with(".plist") || low.ends_with(".xsd") || low.ends_with(".ini") || low.ends_with(".cfg")
+    || low.ends_with(".conf") || low.ends_with(".properties") || low.ends_with(".graphql") || low.ends_with(".gql")
+    || low.ends_with(".prisma") || low.ends_with(".proto") || low.ends_with(".tf") || low.ends_with(".hcl")
+    || low.ends_with(".nix") || low.ends_with(".cmake") || low.ends_with(".gradle") || low.ends_with(".csproj")
+    || low.ends_with(".fsproj") || low.ends_with(".sln") || low.ends_with(".props") || low.ends_with(".targets")
+    || low.ends_with(".dockerfile") || low == "dockerfile" || low == "makefile" || low == "justfile"
+    || low == "cmakelists.txt" || low == "rakefile" || low == "gemfile" || low == "procfile" {
+    return 5
+  }
+
   0
 }
 
@@ -49,14 +217,18 @@ pub fn join_path(dir: str, child: str) -> str {
   "${dir}/${child}"
 }
 
-/// Recursively scans `root` into a flat `FileArena` + `ExtBitmaps`, pruning `.gitignore` entries during traversal.
+/// Recursively scans `root` into a flat `FileArena` + `ExtBitmaps`, pruning root & nested `.gitignore` rules during traversal.
 pub fn scan_tree(root: str) -> ScanResult needs { std.sys.Fs } fails { std.sys.IoError } {
   let arena = bseek.store.arena.new_arena(root)
   let bitmaps = bseek.store.bitmap.new_bitmaps(0)
-  let rules = bseek.store.manifest.load_gitignore_rules(root)
+  let ignore_stack = bseek.scanner.prune.new_ignore_stack()
+  let root_rules = bseek.store.manifest.load_gitignore_rules(root)
+  if root_rules.len() > 0 {
+    bseek.scanner.prune.push_ignore_layer(mut ignore_stack, "", root_rules)
+  }
   let stats = WalkStats { pruned_files: 0, pruned_bytes: 0 }
 
-  walk_dir_recursive(root, "", bseek.types.root_parent(), rules, mut arena, mut bitmaps, mut stats)?
+  walk_dir_recursive(root, "", bseek.types.root_parent(), mut ignore_stack, mut arena, mut bitmaps, mut stats)?
   bseek.store.arena.rollup_dir_sizes(mut arena)
 
   ScanResult {
@@ -71,13 +243,31 @@ fn walk_dir_recursive(
   dir_path: str,
   rel_prefix: str,
   parent_idx: u32,
-  rules: Vec<str>,
+  mut ignore_stack: bseek.scanner.prune.IgnoreStack,
   mut arena: bseek.store.arena.FileArena,
   mut bitmaps: bseek.store.bitmap.ExtBitmaps,
   mut stats: WalkStats,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-  // Verify exact method & DirEntry field names via `blood map --sig 'std.sys.Fs'` on 0.0.30.
   let entries = std.sys.Fs.list(dir_path)?
+
+  // Load nested `.gitignore` when present in a subdirectory (e.g. Laravel `bootstrap/cache/.gitignore`, `storage/logs/.gitignore`).
+  let pushed_local = false
+  if rel_prefix.len() > 0 {
+    let has_local_gi = for e in entries {
+      if e.name == ".gitignore" {
+        break true
+      }
+    } else {
+      false
+    }
+    if has_local_gi {
+      let local_rules = bseek.store.manifest.load_gitignore_rules(dir_path)
+      if local_rules.len() > 0 {
+        bseek.scanner.prune.push_ignore_layer(mut ignore_stack, rel_prefix, local_rules)
+        pushed_local = true
+      }
+    }
+  }
 
   for entry in entries {
     let name = entry.name
@@ -90,7 +280,7 @@ fn walk_dir_recursive(
     let st = std.sys.Fs.stat(full_path) ?? { continue }
 
     if st.kind is .Dir {
-      if bseek.scanner.prune.is_path_ignored("${rel_path}/", rules) {
+      if bseek.scanner.prune.is_stack_entry_ignored(rel_path, true, ignore_stack) {
         continue
       }
       let dir_id = bseek.store.arena.push_node(
@@ -102,9 +292,9 @@ fn walk_dir_recursive(
         0,
         st.modified.ns / 1000000000,
       )
-      walk_dir_recursive(full_path, rel_path, dir_id, rules, mut arena, mut bitmaps, mut stats)?
+      walk_dir_recursive(full_path, rel_path, dir_id, mut ignore_stack, mut arena, mut bitmaps, mut stats)?
     } else {
-      if bseek.scanner.prune.is_path_ignored(rel_path, rules) {
+      if bseek.scanner.prune.is_stack_entry_ignored(rel_path, false, ignore_stack) {
         stats.pruned_files = stats.pruned_files + 1
         stats.pruned_bytes = stats.pruned_bytes + st.len
         continue
@@ -121,6 +311,10 @@ fn walk_dir_recursive(
       )
       bseek.store.bitmap.set_bit(mut bitmaps, ext_id, file_id)
     }
+  }
+
+  if pushed_local {
+    bseek.scanner.prune.pop_ignore_layer(mut ignore_stack)
   }
 }
 

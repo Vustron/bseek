@@ -1,0 +1,477 @@
+namespace bseek.search.refs
+
+/// Workspace-wide incoming caller lookup (`bseek_symbol`) and exact-line text search (`bseek_grep`).
+/// Matching options for `grep_workspace_toon` (case sensitivity and word-boundary enforcement).
+@derive(Copy, Eq, Show)
+pub struct GrepOptions {
+  pub case_sensitive: bool,
+  pub word_only: bool,
+}
+
+/// Single incoming caller or identifier reference site mapped to its enclosing chunk handle and 1-based line.
+pub struct CallerHit {
+  pub chunk_id: u32,
+  pub has_chunk: bool,
+  pub rel_path: str,
+  pub line_no: u32,
+  pub kind: str,
+  pub caller_symbol: str,
+  pub is_call: bool,
+}
+
+@derive(Copy, Eq, Show)
+struct FileChunkSlot {
+  chunk_id: u32,
+  start_line: u32,
+  end_line: u32,
+  kind_id: u16,
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+  if b >= 65 && b <= 90 {
+    return b + 32
+  }
+  b
+}
+
+fn is_ident_byte(b: u8) -> bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+/// Fast zero-allocation raw-byte pre-screen before splitting lines or decoding UTF-8.
+fn bytes_contains_needle(raw: [u8], needle: str, case_sensitive: bool) -> bool {
+  let rlen = raw.len()
+  let nlen = needle.len()
+  if nlen == 0 {
+    return true
+  }
+  if nlen > rlen {
+    return false
+  }
+  let max_start = rlen - nlen
+  let first_n = if case_sensitive { needle.byte(0) } else { ascii_lower_byte(needle.byte(0)) }
+  let i: u64 = 0
+
+  while i <= max_start {
+    let rb = if case_sensitive { raw[i] } else { ascii_lower_byte(raw[i]) }
+    if rb == first_n {
+      let matched = true
+      let j: u64 = 1
+      while j < nlen {
+        let a = if case_sensitive { raw[i + j] } else { ascii_lower_byte(raw[i + j]) }
+        let b = if case_sensitive { needle.byte(j) } else { ascii_lower_byte(needle.byte(j)) }
+        if a != b {
+          matched = false
+          break
+        }
+        j = j + 1
+      }
+      if matched {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn extract_bare_ident(sym: str) -> str {
+  let trimmed = sym.trim()
+  let len = trimmed.len()
+  let i = len
+  while i > 0 {
+    i = i - 1
+    let b = trimmed.byte(i)
+    if b == 46 || b == 92 || b == 58 {
+      return trimmed[(i + 1)..len].clone()
+    }
+  }
+  trimmed.clone()
+}
+
+fn has_u32(xs: Vec<u32>, target: u32) -> bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+fn collect_file_chunks(spans: bseek.store.span.SpanStore, file_id: u32) -> Vec<FileChunkSlot> {
+  let out: Vec<FileChunkSlot> = []
+  let i: u64 = 0
+  while i < spans.records.len() {
+    let rec = spans.records[i]
+    if !bseek.store.incremental.is_tombstone(rec) && rec.span.file_id == file_id {
+      let s_line = rec.span.start_line.to_u32()
+      let cnt = if rec.span.line_count > 0 { rec.span.line_count.to_u32() } else { 1 }
+      out.push(FileChunkSlot {
+        chunk_id: i.to_u32(),
+        start_line: s_line,
+        end_line: s_line + cnt - 1,
+        kind_id: rec.kind_id,
+      })
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn find_enclosing_slot(slots: Vec<FileChunkSlot>, line_no: u32) -> Option<FileChunkSlot> {
+  let best: Option<FileChunkSlot> = .None
+  let best_span: u32 = 4294967295
+  for sl in slots {
+    if line_no >= sl.start_line && line_no <= sl.end_line {
+      let width = (sl.end_line - sl.start_line) + 1
+      if width <= best_span {
+        best_span = width
+        best = .Some(sl)
+      }
+    }
+  }
+  best
+}
+
+fn is_decl_line_of_chunk(
+  enclosing_opt: Option<FileChunkSlot>,
+  def_cids: Vec<u32>,
+  line_no: u32,
+) -> bool {
+  match enclosing_opt {
+    .Some(sl) => {
+      if has_u32(def_cids, sl.chunk_id) && line_no <= (sl.start_line + 2) {
+        return true
+      }
+      false
+    },
+    .None => false,
+  }
+}
+
+/// Scans all eligible files in `arena` for incoming call sites (`ident(`) and references to `target_symbol`.
+/// Prioritizes direct call sites ahead of non-call identifier references and maps each line to its enclosing `cN` handle.
+pub fn find_symbol_callers(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans: bseek.store.span.SpanStore,
+  target_symbol: str,
+  def_cids: Vec<u32>,
+  ext_filter: str,
+  limit: u32,
+) -> Vec<CallerHit> needs { std.sys.Fs } {
+  let bare = extract_bare_ident(target_symbol)
+  if bare.len() < 2 || limit == 0 {
+    return []
+  }
+
+  let ef = bseek.search.lexical.compile_ext_filter(ext_filter)
+  let filter_buckets = bseek.search.lexical.parse_ext_buckets(ext_filter)
+  let use_mask = ef.is_active && filter_buckets.len() > 0 && bseek.search.lexical.bitmaps_populated(bitmaps)
+  let mask_words = if use_mask {
+    bseek.store.bitmap.union_buckets(bitmaps, filter_buckets)
+  } else {
+    []
+  }
+
+  let direct_calls: Vec<CallerHit> = []
+  let other_refs: Vec<CallerHit> = []
+  let max_pool = (limit * 2).to_u64()
+
+  let fi: u64 = 0
+  while fi < arena.nodes.len() && direct_calls.len() < max_pool {
+    let node = arena.nodes[fi]
+    let fid = fi.to_u32()
+    let eligible = !bseek.store.arena.is_dir_node(node)
+      && bseek.extract.chunker.is_candidate_text_bucket(node.ext_id)
+      && node.size_bytes > 0
+      && node.size_bytes <= bseek.extract.chunker.max_indexable_bytes()
+
+    if eligible {
+      let bucket_ok = !use_mask || bseek.store.bitmap.mask_contains(mask_words, fid)
+      if bucket_ok && bseek.search.lexical.file_matches_ext_filter(arena, fid, ef) {
+        let fname = bseek.store.arena.node_name(arena, fid)
+        if !bseek.scanner.walk.should_skip_index_file(fname) {
+          let rel = bseek.store.arena.relative_path(arena, fid)
+          let full = bseek.scanner.walk.join_path(root, rel)
+          let buf = std.bytes.Bytes.new()
+          let ok = try {
+            std.sys.Fs.read_into(full, mut buf)?
+            true
+          } catch {
+            std.sys.IoError { .. } => false,
+          }
+          if ok && bytes_contains_needle(buf.view_of(), bare, true) && bseek.scanner.walk.is_valid_utf8_text_sample(buf.view_of()) {
+            let slots = collect_file_chunks(spans, fid)
+            let text = std.text.from_utf8_lossy(buf.view_of())
+            let tlen = text.len()
+            let pos: u64 = 0
+            let line_no: u32 = 1
+
+            while pos < tlen && direct_calls.len() < max_pool {
+              let lend = pos
+              while lend < tlen && text.byte(lend) != 10 {
+                lend = lend + 1
+              }
+              let line = text[pos..lend].clone()
+              let ref_kind = bseek.extract.chunker.scan_line_ident_ref(fname, line, bare)
+              if ref_kind > 0 {
+                let enc = find_enclosing_slot(slots, line_no)
+                if !is_decl_line_of_chunk(enc, def_cids, line_no) {
+                  let cid: u32 = match enc {
+                    .Some(sl) => sl.chunk_id,
+                    .None => 0,
+                  }
+                  let has_c = match enc {
+                    .Some(_) => true,
+                    .None => false,
+                  }
+                  let klabel = match enc {
+                    .Some(sl) => bseek.extract.chunker.kind_label(sl.kind_id),
+                    .None => "blk",
+                  }
+                  let csym = match enc {
+                    .Some(sl) => bseek.store.span.chunk_symbol(spans, sl.chunk_id),
+                    .None => fname.clone(),
+                  }
+                  let hit = CallerHit {
+                    chunk_id: cid,
+                    has_chunk: has_c,
+                    rel_path: rel.clone(),
+                    line_no: line_no,
+                    kind: klabel,
+                    caller_symbol: csym,
+                    is_call: ref_kind == 2,
+                  }
+                  if ref_kind == 2 {
+                    direct_calls.push(hit)
+                  } else if other_refs.len() < max_pool {
+                    other_refs.push(hit)
+                  }
+                }
+              }
+              pos = if lend < tlen { lend + 1 } else { tlen }
+              line_no = line_no + 1
+            }
+          }
+        }
+      }
+    }
+    fi = fi + 1
+  }
+
+  let out: Vec<CallerHit> = []
+  for dc in direct_calls {
+    if out.len().to_u32() >= limit {
+      break
+    }
+    out.push(CallerHit {
+      chunk_id: dc.chunk_id,
+      has_chunk: dc.has_chunk,
+      rel_path: dc.rel_path.clone(),
+      line_no: dc.line_no,
+      kind: dc.kind.clone(),
+      caller_symbol: dc.caller_symbol.clone(),
+      is_call: dc.is_call,
+    })
+  }
+  for rf in other_refs {
+    if out.len().to_u32() >= limit {
+      break
+    }
+    out.push(CallerHit {
+      chunk_id: rf.chunk_id,
+      has_chunk: rf.has_chunk,
+      rel_path: rf.rel_path.clone(),
+      line_no: rf.line_no,
+      kind: rf.kind.clone(),
+      caller_symbol: rf.caller_symbol.clone(),
+      is_call: rf.is_call,
+    })
+  }
+  out
+}
+
+fn line_matches_pattern(
+  line: str,
+  pattern: str,
+  opts: GrepOptions,
+) -> bool {
+  let llen = line.len()
+  let plen = pattern.len()
+  if plen == 0 || plen > llen {
+    return false
+  }
+  let max_s = llen - plen
+  let i: u64 = 0
+  while i <= max_s {
+    let matched = true
+    let j: u64 = 0
+    while j < plen {
+      let a = if opts.case_sensitive { line.byte(i + j) } else { ascii_lower_byte(line.byte(i + j)) }
+      let b = if opts.case_sensitive { pattern.byte(j) } else { ascii_lower_byte(pattern.byte(j)) }
+      if a != b {
+        matched = false
+        break
+      }
+      j = j + 1
+    }
+    if matched {
+      if !opts.word_only {
+        return true
+      }
+      let prev_ok = i == 0 || !is_ident_byte(line.byte(i - 1))
+      let end = i + plen
+      let next_ok = end == llen || !is_ident_byte(line.byte(end))
+      if prev_ok && next_ok {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn sanitize_toon_preview(line: str) -> str {
+  let trimmed = line.trim()
+  let cap = if trimmed.len() > 140 { 140 } else { trimmed.len() }
+  let out = ""
+  let i: u64 = 0
+  while i < cap {
+    let b = trimmed.byte(i)
+    if b == 124 {
+      out.push(" ")
+    } else if b == 13 || b == 9 {
+      out.push(" ")
+    } else {
+      out.push(trimmed[i..(i + 1)].clone())
+    }
+    i = i + 1
+  }
+  if trimmed.len() > cap {
+    out.push("...")
+  }
+  out
+}
+
+/// Exact-line text/identifier search across all UTF-8 workspace files, formatted as compact TOON rows with chunk handles.
+pub fn grep_workspace_toon(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans_opt: Option<bseek.store.span.SpanStore>,
+  pattern: str,
+  ext_filter: str,
+  opts: GrepOptions,
+  limit: u32,
+  max_tokens: u32,
+) -> str needs { std.sys.Fs } {
+  let out = "root: ${root}\ncols: id|rel_path:line|symbol|text\n"
+  if pattern.len() == 0 || limit == 0 {
+    out.push("# 0 line matches\n")
+    return out
+  }
+
+  let ef = bseek.search.lexical.compile_ext_filter(ext_filter)
+  let filter_buckets = bseek.search.lexical.parse_ext_buckets(ext_filter)
+  let use_mask = ef.is_active && filter_buckets.len() > 0 && bseek.search.lexical.bitmaps_populated(bitmaps)
+  let mask_words = if use_mask {
+    bseek.store.bitmap.union_buckets(bitmaps, filter_buckets)
+  } else {
+    []
+  }
+  let has_spans = match spans_opt {
+    .Some(_) => true,
+    .None => false,
+  }
+
+  let shown: u32 = 0
+  let omitted: u32 = 0
+  let fi: u64 = 0
+
+  while fi < arena.nodes.len() {
+    if shown >= limit {
+      break
+    }
+    let node = arena.nodes[fi]
+    let fid = fi.to_u32()
+    let eligible = !bseek.store.arena.is_dir_node(node)
+      && bseek.extract.chunker.is_candidate_text_bucket(node.ext_id)
+      && node.size_bytes > 0
+      && node.size_bytes <= bseek.extract.chunker.max_indexable_bytes()
+
+    if eligible {
+      let bucket_ok = !use_mask || bseek.store.bitmap.mask_contains(mask_words, fid)
+      if bucket_ok && bseek.search.lexical.file_matches_ext_filter(arena, fid, ef) {
+        let fname = bseek.store.arena.node_name(arena, fid)
+        if !bseek.scanner.walk.should_skip_index_file(fname) {
+          let rel = bseek.store.arena.relative_path(arena, fid)
+          let full = bseek.scanner.walk.join_path(root, rel)
+          let buf = std.bytes.Bytes.new()
+          let ok = try {
+            std.sys.Fs.read_into(full, mut buf)?
+            true
+          } catch {
+            std.sys.IoError { .. } => false,
+          }
+          if ok && bytes_contains_needle(buf.view_of(), pattern, opts.case_sensitive) && bseek.scanner.walk.is_valid_utf8_text_sample(buf.view_of()) {
+            let slots: Vec<FileChunkSlot> = match spans_opt {
+              .Some(sp) => collect_file_chunks(sp, fid),
+              .None => [],
+            }
+            let text = std.text.from_utf8_lossy(buf.view_of())
+            let tlen = text.len()
+            let pos: u64 = 0
+            let line_no: u32 = 1
+
+            while pos < tlen {
+              if shown >= limit {
+                break
+              }
+              let lend = pos
+              while lend < tlen && text.byte(lend) != 10 {
+                lend = lend + 1
+              }
+              let line = text[pos..lend].clone()
+              if line_matches_pattern(line, pattern, opts) {
+                let enc: Option<FileChunkSlot> = if has_spans { find_enclosing_slot(slots, line_no) } else { .None }
+                let handle = match enc {
+                  .Some(sl) => "c${sl.chunk_id}",
+                  .None => "-",
+                }
+                let preview = sanitize_toon_preview(line)
+                let row = match enc {
+                  .Some(sl) => match spans_opt {
+                    .Some(sp) => {
+                      let sym = bseek.store.span.chunk_symbol(sp, sl.chunk_id)
+                      "${handle}|${rel}:${line_no}|${sym}|${preview}\n"
+                    },
+                    .None => "${handle}|${rel}:${line_no}|${fname}|${preview}\n",
+                  },
+                  .None => "${handle}|${rel}:${line_no}|${fname}|${preview}\n",
+                }
+                if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(row) > max_tokens {
+                  omitted = omitted + 1
+                } else {
+                  out.push(row)
+                  shown = shown + 1
+                }
+              }
+              pos = if lend < tlen { lend + 1 } else { tlen }
+              line_no = line_no + 1
+            }
+          }
+        }
+      }
+    }
+    fi = fi + 1
+  }
+
+  if shown == 0 && omitted == 0 {
+    out.push("# no lines matching '${pattern}'\n")
+  } else if omitted > 0 {
+    out.push("# +${omitted} more line matches omitted by token_budget=${max_tokens}\n")
+  }
+  out
+}

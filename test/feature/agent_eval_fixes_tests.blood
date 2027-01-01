@@ -1,0 +1,290 @@
+/// End-to-end regression tests for all 6 multi-agent field-evaluation findings:
+/// 1) PHP/Vue/Python/Dart/C# + arbitrary UTF-8 indexing & lockfile exclusion
+/// 2) Exact extension filtering (`ts` != `.js`/`.css`, `.php` normalization)
+/// 3) Stale `bseek_span` edit detection (`isError: true` + auto-resync handle hints)
+/// 4) Plain-English NL keyword queries (filler stripping + `OR` ranking + symbol BM25 boost)
+/// 5) Gibberish semantic cutoff (`min_semantic_score`) & hybrid tail-padding suppression
+/// 6) Workspace-wide incoming `caller` rows in `bseek_symbol` + exact-line `bseek_grep`
+namespace bseek.tests.feature.agent_eval_fixes
+
+test "indexes vue, php, python, dart, csharp, and custom utf8 files while skipping lockfiles and binaries" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "polyglot_repo"
+    std.sys.Fs.make_dir_all("${root}/src/components")?
+    std.sys.Fs.make_dir_all("${root}/app/Http")?
+
+    let vue_src = "<template>\n  <div>{{ title }}</div>\n</template>\n\n<script setup lang=\"ts\">\nexport async function loadPayrollSummary(empId: string) {\n  return empId\n}\n</script>\n"
+    let dollar = std.text.from_utf8_lossy(b"$")
+    let php_src = "<?php\nnamespace App\\Http;\n\nfinal class PayrollController {\n  public function approveTimesheet("
+    php_src.push(dollar)
+    php_src.push("req) {\n    return true;\n  }\n}\n")
+    let cs_src = "namespace Hrs.Billing;\n\npublic sealed class InvoiceService {\n  public async Task<bool> CaptureInvoiceAsync(int id) {\n    return id > 0;\n  }\n}\n"
+    let dart_src = "class AttendanceRepo {\n  Future<int> fetchShiftHours(String uid) async {\n    return 8;\n  }\n}\n"
+    let py_src = "class LeavePolicy:\n    def calculate_accrual(self, days):\n        return days * 2\n"
+    let custom_utf8 = "RULE_APPROVAL_TIMEOUT=3600\nESCALATION_QUEUE=payroll_ops\n"
+    let lock_json = "{\"name\":\"bridge_hrs\",\"lockfileVersion\":3,\"packages\":{\"node_modules/lodash\":{\"version\":\"4.17.21\",\"marker\":\"uniquelocktoken\"}}}\n"
+
+    std.sys.write_text("${root}/src/components/PayrollCard.vue", vue_src)?
+    std.sys.write_text("${root}/app/Http/PayrollController.php", php_src)?
+    std.sys.write_text("${root}/src/InvoiceService.cs", cs_src)?
+    std.sys.write_text("${root}/src/attendance_repo.dart", dart_src)?
+    std.sys.write_text("${root}/src/leave_policy.py", py_src)?
+    std.sys.write_text("${root}/src/payroll.rules", custom_utf8)?
+    std.sys.write_text("${root}/package-lock.json", lock_json)?
+    std.sys.write_text("${root}/composer.lock", "{\"packages\":[{\"name\":\"uniquelocktoken\"}]}\n")?
+    std.sys.Fs.write("${root}/src/blob.custom", [0, 255, 128, 0, 42])?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+
+    // Lockfiles and NUL-byte binaries are excluded from chunks_fts
+    let lock_hits = bseek.search.lexical.query_lexical("uniquelocktoken", scanned.arena, scanned.bitmaps, spans, "", 10)?
+    assert lock_hits.len() == 0
+
+    // Vue, PHP, C#, Dart, Python, and custom UTF-8 `.rules` files are all indexed with scoped symbols
+    let vue_hits = bseek.search.lexical.query_lexical("loadPayrollSummary", scanned.arena, scanned.bitmaps, spans, "vue", 5)?
+    assert vue_hits.len() == 1
+    assert vue_hits[0].symbol == "loadPayrollSummary"
+
+    let php_hits = bseek.search.lexical.query_lexical("approveTimesheet", scanned.arena, scanned.bitmaps, spans, ".php", 5)?
+    assert php_hits.len() == 1
+    assert php_hits[0].symbol == "PayrollController.approveTimesheet"
+
+    let cs_hits = bseek.search.lexical.query_lexical("CaptureInvoiceAsync", scanned.arena, scanned.bitmaps, spans, "cs", 5)?
+    assert cs_hits.len() == 1
+    assert cs_hits[0].symbol == "InvoiceService.CaptureInvoiceAsync"
+
+    let dart_hits = bseek.search.lexical.query_lexical("fetchShiftHours", scanned.arena, scanned.bitmaps, spans, "dart", 5)?
+    assert dart_hits.len() == 1
+    assert dart_hits[0].symbol == "AttendanceRepo.fetchShiftHours"
+
+    let py_hits = bseek.search.lexical.query_lexical("calculate_accrual", scanned.arena, scanned.bitmaps, spans, "py", 5)?
+    assert py_hits.len() == 1
+    assert py_hits[0].symbol == "LeavePolicy.calculate_accrual"
+
+    let custom_hits = bseek.search.lexical.query_lexical("ESCALATION_QUEUE", scanned.arena, scanned.bitmaps, spans, "rules", 5)?
+    assert custom_hits.len() == 1
+    assert custom_hits[0].rel_path == "src/payroll.rules"
+  }
+}
+
+test "ext filter matches exact extensions instead of leaking sibling bucket files" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "ext_exact_repo"
+    std.sys.Fs.make_dir_all("${root}/web")?
+    std.sys.write_text("${root}/web/api.ts", "export function sharedTokenHelper() { return 1 }\n")?
+    std.sys.write_text("${root}/web/legacy.js", "export function sharedTokenHelper() { return 2 }\n")?
+    std.sys.write_text("${root}/web/style.css", ".sharedTokenHelper { color: red; }\n")?
+    std.sys.write_text("${root}/web/View.vue", "<script setup>\nfunction sharedTokenHelper() { return 3 }\n</script>\n")?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+
+    let ts_only = bseek.search.lexical.query_lexical("sharedTokenHelper", scanned.arena, scanned.bitmaps, spans, "ts", 10)?
+    assert ts_only.len() == 1
+    assert ts_only[0].rel_path == "web/api.ts"
+
+    let vue_js = bseek.search.lexical.query_lexical("sharedTokenHelper", scanned.arena, scanned.bitmaps, spans, ".vue, js", 10)?
+    assert vue_js.len() == 2
+
+    // Explicit group alias `web` still matches all 4 bucket-3 files
+    let all_web = bseek.search.lexical.query_lexical("sharedTokenHelper", scanned.arena, scanned.bitmaps, spans, "web", 10)?
+    assert all_web.len() == 4
+  }
+}
+
+test "plain-english questions match in lex mode while gibberish returns empty in sem and hybrid" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "nl_query_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text(
+      "${root}/src/span.blood",
+      "namespace span\n\n/// Detects when the workspace index is stale on disk and triggers rescan.\npub fn check_stale_index(path: str) -> bool {\n  path.len() > 0\n}\n",
+    )?
+    std.sys.write_text(
+      "${root}/src/math.blood",
+      "namespace math\n\npub fn add_counts(a: u32, b: u32) -> u32 {\n  a + b\n}\n",
+    )?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+    let vecs = bseek.search.vector.build_vector_store(root, scanned.arena, spans)
+
+    // Plain-English question succeeds directly in keyword (`lex`) mode despite "what", "happens", "when", "is"
+    let lex_q = bseek.search.lexical.query_lexical(
+      "what happens when index is stale?",
+      scanned.arena,
+      scanned.bitmaps,
+      spans,
+      "blood",
+      5,
+    )?
+    assert lex_q.len() >= 1
+    assert lex_q[0].symbol == "check_stale_index"
+
+    // Partial-match NL query still succeeds in `lex` mode even when one word ("corrupted") is absent from code
+    let partial_q = bseek.search.lexical.query_lexical(
+      "what happens when index is stale or corrupted?",
+      scanned.arena,
+      scanned.bitmaps,
+      spans,
+      "blood",
+      5,
+    )?
+    assert partial_q.len() >= 1
+    assert partial_q[0].symbol == "check_stale_index"
+
+    // Gibberish returns 0 hits in `sem` and `hybrid` instead of 5 random low-cosine collisions
+    let gib_sem = bseek.search.vector.query_semantic(
+      "xqzvplmkj9941blarg",
+      scanned.arena,
+      scanned.bitmaps,
+      spans,
+      vecs,
+      "blood",
+      5,
+    )
+    assert gib_sem.len() == 0
+
+    let gib_hyb = bseek.search.vector.query_hybrid(
+      "xqzvplmkj9941blarg",
+      "hybrid",
+      scanned.arena,
+      scanned.bitmaps,
+      spans,
+      .Some(vecs),
+      "blood",
+      5,
+    )?
+    assert gib_hyb.len() == 0
+  }
+}
+
+test "bseek_span detects edited files on disk, sets isError true, evicts seen cache, and auto-syncs new handle" {
+  provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    let root = "stale_span_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text(
+      "${root}/src/jwt.blood",
+      "namespace auth\n\npub fn verify_token(x: str) -> bool {\n  x.len() > 4\n}\n",
+    )?
+
+    let _init = bseek.store.incremental.sync_workspace(root, true)?
+    let session = bseek.mcp.server.new_session(root)
+
+    // First span fetch succeeds and caches c1 in session.seen_chunks
+    let first = bseek.mcp.server.exec_bseek_span(mut session, "{\"handles\":[\"c1\"]}")
+    assert !first.is_error
+    assert first.text.contains("verify_token")
+    assert bseek.mcp.server.is_chunk_seen(session, 1)
+
+    // Repeat fetch before edit emits compact [UNCHANGED_IN_CONTEXT]
+    let repeat_ok = bseek.mcp.server.exec_bseek_span(mut session, "{\"handles\":[\"c1\"]}")
+    assert !repeat_ok.is_error
+    assert repeat_ok.text.contains("[UNCHANGED_IN_CONTEXT]")
+
+    // Edit file on disk without running scan: shifting byte offsets & lines!
+    std.sys.write_text(
+      "${root}/src/jwt.blood",
+      "namespace auth\n\npub fn header_guard() -> bool {\n  true\n}\n\npub fn verify_token(x: str) -> bool {\n  x.len() > 16 && x.starts_with(\"tk_\")\n}\n",
+    )?
+
+    // Reusing old handle c1 MUST NOT return [UNCHANGED_IN_CONTEXT] or mid-line garbage; it must error & auto-sync!
+    let stale_res = bseek.mcp.server.exec_bseek_span(mut session, "{\"handles\":[\"c1\"]}")
+    assert stale_res.is_error
+    assert stale_res.text.contains("stale span")
+    assert stale_res.text.contains("auto-synced")
+    assert stale_res.text.contains("verify_token")
+    assert !bseek.mcp.server.is_chunk_seen(session, 1)
+  }
+}
+
+test "bseek_symbol finds cross-file incoming callers with exact line numbers and bseek_grep matches lines" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "callers_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text(
+      "${root}/src/rrf.blood",
+      "namespace rrf\n\npub fn fuse_rankings(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {\n  a\n}\n",
+    )?
+    std.sys.write_text(
+      "${root}/src/vector.blood",
+      "namespace vec_search\n\npub fn run_hybrid(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {\n  // fuse_rankings() in comment ignored\n  let out = fuse_rankings(a, b)\n  out\n}\n",
+    )?
+    std.sys.write_text(
+      "${root}/src/bench.blood",
+      "namespace bench\n\npub fn bench_fusion() -> u64 {\n  let ids = fuse_rankings([1], [2])\n  ids.len()\n}\n",
+    )?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    bseek.scanner.prune.save_tier0_pruned(root, scanned)?
+    let _spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+
+    let session = bseek.mcp.server.new_session(root)
+    let sym_out = bseek.mcp.server.exec_bseek_symbol(session, "{\"symbol\":\"fuse_rankings\"}")
+    assert !sym_out.is_error
+    // Definition + both cross-file callers with exact line numbers (line 5 in vector.blood, line 4 in bench.blood)
+    assert sym_out.text.contains("src/rrf.blood:3-5|fn|fuse_rankings|match")
+    assert sym_out.text.contains("src/vector.blood:5|fn|run_hybrid|caller")
+    assert sym_out.text.contains("src/bench.blood:4|fn|bench_fusion|caller")
+
+    let grep_out = bseek.mcp.server.exec_bseek_grep(
+      session,
+      "{\"pattern\":\"fuse_rankings\",\"ext\":\"blood\",\"word\":true}",
+    )
+    assert !grep_out.is_error
+    assert grep_out.text.contains("src/rrf.blood:3|fuse_rankings|")
+    assert grep_out.text.contains("src/vector.blood:5|run_hybrid|")
+    assert grep_out.text.contains("src/bench.blood:4|bench_fusion|")
+  }
+}
+
+test "per-file hit diversity prevents one large file from monopolizing top results while still backfilling single-file queries" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "diversity_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+
+    let mega = "namespace mega\n\n"
+    mega.push("pub fn route_alpha() -> u32 {\n  dispatch_controller(1)\n}\n\n")
+    mega.push("pub fn route_beta() -> u32 {\n  dispatch_controller(2)\n}\n\n")
+    mega.push("pub fn route_gamma() -> u32 {\n  dispatch_controller(3)\n}\n\n")
+    mega.push("pub fn route_delta() -> u32 {\n  dispatch_controller(4)\n}\n\n")
+    mega.push("pub fn route_epsilon() -> u32 {\n  dispatch_controller(5)\n}\n\n")
+    mega.push("pub fn route_zeta() -> u32 {\n  dispatch_controller(6)\n}\n")
+
+    std.sys.write_text("${root}/src/mega_routes.blood", mega)?
+    std.sys.write_text("${root}/src/users.blood", "namespace users\n\npub fn users_handler() -> u32 {\n  dispatch_controller(10)\n}\n")?
+    std.sys.write_text("${root}/src/payroll.blood", "namespace payroll\n\npub fn payroll_handler() -> u32 {\n  dispatch_controller(20)\n}\n")?
+    std.sys.write_text("${root}/src/leave.blood", "namespace leave\n\npub fn leave_handler() -> u32 {\n  dispatch_controller(30)\n}\n")?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+
+    // With limit=6, mega_routes.blood gets at most 2 primary slots so all 3 smaller files appear too!
+    let diverse = bseek.search.lexical.query_lexical("dispatch_controller", scanned.arena, scanned.bitmaps, spans, "blood", 6)?
+    assert diverse.len() == 6
+    let mega_count: u32 = 0
+    let saw_users = false
+    let saw_payroll = false
+    let saw_leave = false
+    for h in diverse {
+      if h.rel_path == "src/mega_routes.blood" {
+        mega_count = mega_count + 1
+      } else if h.rel_path == "src/users.blood" {
+        saw_users = true
+      } else if h.rel_path == "src/payroll.blood" {
+        saw_payroll = true
+      } else if h.rel_path == "src/leave.blood" {
+        saw_leave = true
+      }
+    }
+    assert mega_count <= 3
+    assert saw_users
+    assert saw_payroll
+    assert saw_leave
+
+    // Single-file backfill: searching "route_" (only in mega_routes.blood) still returns all 6 chunks!
+    let single_file = bseek.search.lexical.query_lexical("route", scanned.arena, scanned.bitmaps, spans, "blood", 6)?
+    assert single_file.len() == 6
+  }
+}

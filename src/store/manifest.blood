@@ -113,42 +113,47 @@ pub fn diff_manifests(prev: WorkspaceManifest, curr: WorkspaceManifest) -> Manif
     }
   }
 
+  let prev_map = bseek.store.incremental.new_hash_slot_map(prev.entries.len())
+  let pi: u64 = 0
+  while pi < prev.entries.len() {
+    bseek.store.incremental.slot_map_put(mut prev_map, prev.entries[pi].path_hash, pi)
+    pi = pi + 1
+  }
+
+  let curr_map = bseek.store.incremental.new_hash_slot_map(curr.entries.len())
+  let ci: u64 = 0
+  while ci < curr.entries.len() {
+    bseek.store.incremental.slot_map_put(mut curr_map, curr.entries[ci].path_hash, ci)
+    ci = ci + 1
+  }
+
   let added: u32 = 0
   let modified: u32 = 0
   let unchanged: u32 = 0
 
   for c in curr.entries {
-    let found = false
-    let same = false
-    for p in prev.entries {
-      if p.path_hash == c.path_hash {
-        found = true
+    match bseek.store.incremental.slot_map_get(prev_map, c.path_hash) {
+      .Some(pslot) => {
+        let p = prev.entries[pslot]
         if p.size_bytes == c.size_bytes && p.mtime_unix == c.mtime_unix {
-          same = true
+          unchanged = unchanged + 1
+        } else {
+          modified = modified + 1
         }
-        break
-      }
-    }
-    if !found {
-      added = added + 1
-    } else if same {
-      unchanged = unchanged + 1
-    } else {
-      modified = modified + 1
+      },
+      .None => {
+        added = added + 1
+      },
     }
   }
 
   let deleted: u32 = 0
   for p in prev.entries {
-    let still_present = for c in curr.entries {
-      if c.path_hash == p.path_hash {
-        break true
-      }
-    } else {
-      false
-    }
-    if !still_present {
-      deleted = deleted + 1
+    match bseek.store.incremental.slot_map_get(curr_map, p.path_hash) {
+      .Some(_) => {},
+      .None => {
+        deleted = deleted + 1
+      },
     }
   }
 
@@ -243,10 +248,10 @@ pub fn load_manifest(root: str) -> Option<WorkspaceManifest> needs { std.sys.Fs 
   decode_manifest(buf.view_of())
 }
 
-/// Loads simple non-comment `.gitignore` patterns from `root/.gitignore` (returns empty vec if absent).
-pub fn load_gitignore_rules(root: str) -> Vec<str> needs { std.sys.Fs } {
+/// Loads non-comment `.gitignore` patterns (including `!` negations) from `dir_path/.gitignore`.
+pub fn load_gitignore_rules(dir_path: str) -> Vec<str> needs { std.sys.Fs } {
   let rules: Vec<str> = []
-  let gi_path = bseek.scanner.walk.join_path(root, ".gitignore")
+  let gi_path = bseek.scanner.walk.join_path(dir_path, ".gitignore")
   let exists = std.sys.Fs.exists(gi_path) ?? false
   if !exists {
     return rules
@@ -270,7 +275,7 @@ pub fn load_gitignore_rules(root: str) -> Vec<str> needs { std.sys.Fs } {
     let at_end = i == len
     if at_end || text.byte(i) == 10 {
       let line = text[start..i].trim().clone()
-      if line.len() > 0 && !line.starts_with("#") && !line.starts_with("!") {
+      if line.len() > 0 && !line.starts_with("#") {
         rules.push(line)
       }
       start = i + 1
@@ -280,37 +285,7 @@ pub fn load_gitignore_rules(root: str) -> Vec<str> needs { std.sys.Fs } {
   rules
 }
 
-/// Returns true if `rel_path` matches a simple `.gitignore` rule (exact name, `*.ext`, or `dir/`).
+/// Returns true if `rel_path` matches `.gitignore` rules (glob, `dir/`, anchored, and `!` negation).
 pub fn is_ignored(rel_path: str, rules: Vec<str>) -> bool {
-  let base = path_basename(rel_path)
-  for rule in rules {
-    if rule.starts_with("*.") {
-      let suffix = rule[1..rule.len()].clone()
-      if base.ends_with(suffix) {
-        return true
-      }
-    } else if rule.ends_with("/") {
-      let bare = rule[0..(rule.len() - 1)].clone()
-      if rel_path.starts_with(rule) || rel_path == bare {
-        return true
-      }
-    } else {
-      if rel_path == rule || base == rule {
-        return true
-      }
-    }
-  }
-  false
-}
-
-fn path_basename(path: str) -> str {
-  let len = path.len()
-  let i = len
-  while i > 0 {
-    i = i - 1
-    if path.byte(i) == 47 {
-      return path[(i + 1)..len].clone()
-    }
-  }
-  path.clone()
+  bseek.scanner.prune.is_path_ignored(rel_path, rules)
 }

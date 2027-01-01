@@ -3,7 +3,7 @@ namespace bseek
 /// CLI entrypoint for bseek: scan, tree, hybrid query, span fetch, in-binary HTTP embed, and MCP server.
 @derive(cli.Command)
 pub struct CliArgs {
-  @cli.Command(short: "m", help: "Mode: scan | rescan | tree | q | span | embed | embed-run | embed-apply | bench | mcp", default: "tree")
+  @cli.Command(short: "m", help: "Mode: scan | rescan | tree | q | grep | span | embed | embed-run | embed-apply | bench | mcp", default: "tree")
   mode: str,
 
   @cli.Command(short: "p", help: "Target workspace or drive path", default: ".")
@@ -283,6 +283,41 @@ pub fn run(
       let no_vec: Option<Vec<i64>> = .None
       run_query_cmd(args, no_vec)?
     },
+    "grep" => {
+      let pattern = join_terms(args.terms)
+      if pattern.len() == 0 {
+        std.sys.Stdio.write_out("usage: bseek -m grep [-p path] [-e ext] [-n limit] <pattern>\n")?
+        return
+      }
+      let arena = match bseek.scanner.walk.load_arena(args.path) {
+        .Some(cached) => cached,
+        .None => {
+          let pruned = bseek.scanner.prune.scan_tree_pruned(args.path)?
+          pruned.arena
+        },
+      }
+      let bitmaps = match bseek.scanner.walk.load_bitmaps(args.path) {
+        .Some(b) => b,
+        .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
+      }
+      let spans_opt = bseek.store.span.load_spans(args.path)
+      let opts = bseek.search.refs.GrepOptions {
+        case_sensitive: false,
+        word_only: false,
+      }
+      let toon = bseek.search.refs.grep_workspace_toon(
+        args.path,
+        arena,
+        bitmaps,
+        spans_opt,
+        pattern,
+        args.ext,
+        opts,
+        args.top,
+        args.max_tokens,
+      )
+      std.sys.Stdio.write_out(toon)?
+    },
     "span" => {
       if args.terms.len() == 0 {
         std.sys.Stdio.write_out("usage: bseek -m span [-p path] c0 [c4 ...]\n")?
@@ -354,7 +389,7 @@ pub fn run(
       bseek.mcp.server.serve_stdio(args.path)?
     },
     _ => {
-      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | rescan | tree | q | span | embed | embed-run | embed-apply | bench | mcp)\n")?
+      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | rescan | tree | q | grep | span | embed | embed-run | embed-apply | bench | mcp)\n")?
     },
   }
 }

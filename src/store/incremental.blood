@@ -216,14 +216,6 @@ pub fn patch_workspace_in_db(
             sym_len: 0,
             kind_id: tombstone_kind(),
           }
-          if try_native_del {
-            let del_res = bseek.search.lexical.delete_chunk_row(old_cid.to_u32())?
-            if del_res.native_delete {
-              fts_deleted = fts_deleted + 1
-            } else {
-              try_native_del = false
-            }
-          }
           if old_cid < vectors.chunk_count.to_u64() {
             bseek.search.vector.zero_vector_at(mut vectors, old_cid)
           }
@@ -234,19 +226,33 @@ pub fn patch_workspace_in_db(
     old_cid = old_cid + 1
   }
 
-  // Step B: Read, chunk, embed, and FTS5-insert ONLY added or modified eligible text files.
+  if try_native_del && dropped_ids.len() > 0 {
+    let del_batch = bseek.search.lexical.delete_chunk_rows_batch(dropped_ids)?
+    fts_deleted = del_batch.deleted
+    if !del_batch.native_delete {
+      try_native_del = false
+    }
+  }
+
+  // Step B: Read, chunk, embed, and batch-insert ONLY added or modified eligible text files.
   let reindexed_chunks: u32 = 0
+  let pending_fts: Vec<bseek.search.lexical.PendingFtsRow> = []
   let fi: u64 = 0
   while fi < curr_arena.nodes.len() {
     let node = curr_arena.nodes[fi]
     let is_dir = bseek.store.arena.is_dir_node(node)
     let eligible = !is_dir
-      && bseek.extract.chunker.is_text_bucket(node.ext_id)
+      && bseek.extract.chunker.is_candidate_text_bucket(node.ext_id)
       && node.size_bytes > 0
       && node.size_bytes <= bseek.extract.chunker.max_indexable_bytes()
 
     if eligible {
       let file_id = fi.to_u32()
+      let check_name = bseek.store.arena.node_name(curr_arena, file_id)
+      if bseek.scanner.walk.should_skip_index_file(check_name) {
+        fi = fi + 1
+        continue
+      }
       let rel = bseek.store.arena.relative_path(curr_arena, file_id)
       let ph = bseek.store.manifest.hash_str_64(rel)
       let is_unchanged = match slot_map_get(prev_idx_map, ph) {
@@ -269,7 +275,7 @@ pub fn patch_workspace_in_db(
         } catch {
           std.sys.IoError { .. } => false,
         }
-        if read_ok {
+        if read_ok && bseek.scanner.walk.is_valid_utf8_text_sample(buf.view_of()) {
           let text = std.text.from_utf8_lossy(buf.view_of())
           let chunks = if node.ext_id == 1 {
             bseek.extract.chunker.chunk_text(file_id, name, text, 60)
@@ -278,10 +284,15 @@ pub fn patch_workspace_in_db(
           }
           for ch in chunks {
             let chunk_id = bseek.store.span.push_chunk(mut spans, ch.span, ch.kind_id, ch.symbol)
-            let _ = sql.exec(
-              "INSERT INTO chunks_fts(rowid, symbol, body) VALUES(?, ?, ?)",
-              [sql.int((chunk_id + 1).to_i64()), sql.text(ch.symbol), sql.text(ch.body)],
-            )?
+            pending_fts.push(bseek.search.lexical.PendingFtsRow {
+              rowid: (chunk_id + 1).to_i64(),
+              symbol: ch.symbol.clone(),
+              body: ch.body.clone(),
+            })
+            if pending_fts.len() >= 1000 {
+              bseek.search.lexical.flush_fts_batch(pending_fts)?
+              pending_fts = []
+            }
             let vec_i8 = bseek.search.vector.embed_signed_i8(ch.symbol, ch.body)
             bseek.search.vector.push_vector(mut vectors, vec_i8)
             reindexed_chunks = reindexed_chunks + 1
@@ -290,6 +301,10 @@ pub fn patch_workspace_in_db(
       }
     }
     fi = fi + 1
+  }
+
+  if pending_fts.len() > 0 {
+    bseek.search.lexical.flush_fts_batch(pending_fts)?
   }
 
   let dense_stats = bseek.search.embed.apply_dense_sidecar(root, curr_arena, spans, mut vectors)
