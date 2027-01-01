@@ -1,0 +1,577 @@
+namespace bseek.mcp.server
+
+/// Live MCP stdio JSON-RPC 2.0 server with TOON responses and per-session `[UNCHANGED]` deduplication.
+/// Result produced by executing one bseek MCP tool.
+pub struct ToolOutput {
+  pub text: str,
+  pub is_error: bool,
+}
+
+/// Stateful MCP session tracking default workspace root and already-delivered chunk handles.
+pub struct McpSession {
+  pub root_path: str,
+  pub seen_chunks: Vec<u32>,
+  pub initialized: bool,
+}
+
+/// Creates a fresh MCP session anchored at `root_path`.
+pub fn new_session(root_path: str) -> McpSession {
+  McpSession {
+    root_path: root_path.clone(),
+    seen_chunks: [],
+    initialized: false,
+  }
+}
+
+/// Checks whether `chunk_id` has already been sent to the LLM in this MCP session.
+pub fn is_chunk_seen(session: McpSession, chunk_id: u32) -> bool {
+  for id in session.seen_chunks {
+    if id == chunk_id {
+      return true
+    }
+  }
+  false
+}
+
+/// Marks `chunk_id` as delivered in this MCP session so future calls emit compact `[UNCHANGED]` stubs.
+pub fn mark_chunk_seen(mut session: McpSession, chunk_id: u32) {
+  if !is_chunk_seen(session, chunk_id) {
+    session.seen_chunks.push(chunk_id)
+  }
+}
+
+/// Returns the MCP `initialize` result JSON with concise progressive-disclosure instructions.
+pub fn initialize_result_json() -> str {
+  let instr = bseek.mcp.jsonrpc.json_string(
+    "Use progressive disclosure: 1) bseek_tree for disk/folder map, 2) bseek_query or bseek_symbol for TOON hit handles (c0, c4), 3) bseek_span to read exact source lines on demand."
+  )
+  "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bseek\",\"version\":\"0.1.0\"},\"instructions\":${instr}}"
+}
+
+/// Returns the concise MCP `tools/list` JSON schema for bseek's 4 progressive-disclosure tools.
+pub fn tools_list_result_json() -> str {
+  let t1 = "{\"name\":\"bseek_tree\",\"description\":\"WizTree-style size-sorted folded directory tree in TOON format.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional root directory (defaults to server workspace)\"},\"depth\":{\"type\":\"integer\",\"description\":\"Max directory depth (default 3)\"},\"top\":{\"type\":\"integer\",\"description\":\"Max entries per directory (default 12)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"},\"rescan\":{\"type\":\"boolean\",\"description\":\"Force Tier-0 rescan before rendering\"}}}}"
+  let t2 = "{\"name\":\"bseek_query\",\"description\":\"BM25 lexical search over zero-duplicate FTS5 with extension bitmap pre-filtering. Returns compact TOON rows with chunk handles (c0, c4) and [UNCHANGED] dedup markers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search keywords or identifier names\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"ext\":{\"type\":\"string\",\"description\":\"Comma-separated extension/type filter (e.g. blood,md,rs)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max hits (default 15)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"query\"]}}"
+  let t3 = "{\"name\":\"bseek_span\",\"description\":\"Zero-copy disk reader fetching exact line-numbered source slices for chunk handles from bseek_query or bseek_symbol. Deduplicates repeated handles per session unless force=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Chunk handles such as ['c0','c4']\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 1200)\"},\"force\":{\"type\":\"boolean\",\"description\":\"Bypass session [UNCHANGED_IN_CONTEXT] dedup\"}},\"required\":[\"handles\"]}}"
+  let t4 = "{\"name\":\"bseek_symbol\",\"description\":\"Fast AST/declaration symbol outline and same-file neighborhood lookup directly from .bseek/chunks.bin without reading full bodies.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"Symbol name or case-insensitive substring\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"ext\":{\"type\":\"string\",\"description\":\"Optional extension filter (e.g. blood,md)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"symbol\"]}}"
+  "{\"tools\":[${t1},${t2},${t3},${t4}]}"
+}
+
+/// Case-insensitive ASCII substring search (zero stdlib method assumptions).
+pub fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+  let hlen = haystack.len()
+  let nlen = needle.len()
+  if nlen == 0 {
+    return true
+  }
+  if nlen > hlen {
+    return false
+  }
+  let max_start = hlen - nlen
+  let i: u64 = 0
+  while i <= max_start {
+    let matched = true
+    let j: u64 = 0
+    while j < nlen {
+      if to_ascii_lower(haystack.byte(i + j)) != to_ascii_lower(needle.byte(j)) {
+        matched = false
+        break
+      }
+      j = j + 1
+    }
+    if matched {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn to_ascii_lower(b: u8) -> u8 {
+  if b >= 65 && b <= 90 {
+    return b + 32
+  }
+  b
+}
+
+/// Executes `bseek_tree` against cached `.bseek/meta.bin` (or scans on the fly).
+pub fn exec_bseek_tree(
+  mut session: McpSession,
+  args_json: str,
+) -> ToolOutput needs { std.sys.Fs } {
+  let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path.clone())
+  let depth = bseek.mcp.jsonrpc.get_u32_or(args_json, "depth", 3)
+  let top = bseek.mcp.jsonrpc.get_u32_or(args_json, "top", 12)
+  let max_tokens = bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 650)
+  let rescan = bseek.mcp.jsonrpc.get_bool_field(args_json, "rescan")
+
+  if rescan {
+    session.seen_chunks = []
+  }
+
+  let cached: Option<bseek.store.arena.FileArena> = if rescan { .None } else { bseek.scanner.walk.load_arena(root) }
+  match cached {
+    .Some(arena) => {
+      let view = bseek.store.arena.format_tree_toon(arena, depth, top.to_u64(), max_tokens)
+      ToolOutput { text: view, is_error: false }
+    },
+    .None => {
+      try {
+        let scanned = bseek.scanner.walk.scan_tree(root)?
+        let view = bseek.store.arena.format_tree_toon(scanned.arena, depth, top.to_u64(), max_tokens)
+        let _ = try {
+          bseek.scanner.walk.save_tier0(root, scanned)?
+          true
+        } catch {
+          _ => false,
+        }
+        ToolOutput { text: view, is_error: false }
+      } catch {
+        _ => ToolOutput { text: "error: unable to scan directory '${root}'", is_error: true },
+      }
+    },
+  }
+}
+
+/// Executes `bseek_symbol` directly over `.bseek/chunks.bin`, returning matching symbols + same-file outline.
+pub fn exec_bseek_symbol(
+  session: McpSession,
+  args_json: str,
+) -> ToolOutput needs { std.sys.Fs } {
+  let query_sym = bseek.mcp.jsonrpc.get_str_or(args_json, "symbol", "")
+  if query_sym.trim().len() == 0 {
+    return ToolOutput { text: "error: missing required 'symbol' parameter", is_error: true }
+  }
+  let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path.clone())
+  let ext_filter = bseek.mcp.jsonrpc.get_str_or(args_json, "ext", "")
+  let max_tokens = bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 650)
+
+  let arena = match bseek.scanner.walk.load_arena(root) {
+    .Some(a) => a,
+    .None => return ToolOutput { text: "error: no .bseek/meta.bin found in '${root}' — run bseek -m scan first", is_error: true },
+  }
+  let bitmaps = match bseek.scanner.walk.load_bitmaps(root) {
+    .Some(b) => b,
+    .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
+  }
+  let spans = match bseek.store.span.load_spans(root) {
+    .Some(s) => s,
+    .None => return ToolOutput { text: "error: no .bseek/chunks.bin found in '${root}' — run bseek -m scan first", is_error: true },
+  }
+
+  let filter_buckets = bseek.search.lexical.parse_ext_buckets(ext_filter)
+  let use_mask = filter_buckets.len() > 0
+  let mask_words = if use_mask {
+    bseek.store.bitmap.union_buckets(bitmaps, filter_buckets)
+  } else {
+    []
+  }
+
+  let matched_ids: Vec<u32> = []
+  let matched_files: Vec<u32> = []
+
+  let idx: u64 = 0
+  while idx < spans.records.len() {
+    let cid = idx.to_u32()
+    let rec = spans.records[idx]
+    if !use_mask || bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id) {
+      let sym = bseek.store.span.chunk_symbol(spans, cid)
+      if contains_ascii_ci(sym, query_sym) {
+        matched_ids.push(cid)
+        if !vec_contains_u32(matched_files, rec.span.file_id) {
+          matched_files.push(rec.span.file_id)
+        }
+      }
+    }
+    idx = idx + 1
+  }
+
+  let out = "root: ${root}\ncols: id|rel_path:lines|kind|symbol|rel\n"
+  let omitted: u32 = 0
+
+  for cid in matched_ids {
+    let rec = spans.records[cid.to_u64()]
+    let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+    let sym = bseek.store.span.chunk_symbol(spans, cid)
+    let kind = bseek.extract.chunker.kind_label(rec.kind_id)
+    let end_line = rec.span.start_line + rec.span.line_count - 1
+    let tag = if is_chunk_seen(session, cid) { "match,UNCHANGED" } else { "match" }
+    let row = "c${cid}|${rel}:${rec.span.start_line}-${end_line}|${kind}|${sym}|${tag}\n"
+    if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(row) > max_tokens {
+      omitted = omitted + 1
+    } else {
+      out.push(row)
+    }
+  }
+
+  // Append sibling declarations in the matched file(s) so the agent sees the structural neighborhood.
+  let sidx: u64 = 0
+  while sidx < spans.records.len() {
+    let cid = sidx.to_u32()
+    let rec = spans.records[sidx]
+    if vec_contains_u32(matched_files, rec.span.file_id) && !vec_contains_u32(matched_ids, cid) {
+      let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+      let sym = bseek.store.span.chunk_symbol(spans, cid)
+      let kind = bseek.extract.chunker.kind_label(rec.kind_id)
+      let end_line = rec.span.start_line + rec.span.line_count - 1
+      let row = "c${cid}|${rel}:${rec.span.start_line}-${end_line}|${kind}|${sym}|sibling\n"
+      if bseek.store.toon.estimate_tokens(out) + bseek.store.toon.estimate_tokens(row) > max_tokens {
+        omitted = omitted + 1
+      } else {
+        out.push(row)
+      }
+    }
+    sidx = sidx + 1
+  }
+
+  if matched_ids.len() == 0 {
+    out.push("# no symbols matching '${query_sym}'\n")
+  } else if omitted > 0 {
+    out.push("# +${omitted} more symbols omitted by token_budget=${max_tokens}\n")
+  }
+  ToolOutput { text: out, is_error: false }
+}
+
+/// Executes `bseek_span` with session-level `[UNCHANGED_IN_CONTEXT]` deduplication.
+pub fn exec_bseek_span(
+  mut session: McpSession,
+  args_json: str,
+) -> ToolOutput needs { std.sys.Fs } {
+  let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path.clone())
+  let max_tokens = bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 1200)
+  let force = bseek.mcp.jsonrpc.get_bool_field(args_json, "force")
+
+  let raw_handles = bseek.mcp.jsonrpc.get_str_array_field(args_json, "handles")
+  if raw_handles.len() == 0 {
+    match bseek.mcp.jsonrpc.get_str_field(args_json, "handle") {
+      .Some(h) => raw_handles.push(h),
+      .None => {},
+    }
+  }
+  if raw_handles.len() == 0 {
+    return ToolOutput { text: "error: missing required 'handles' parameter (e.g. [\"c0\"])", is_error: true }
+  }
+
+  let arena = match bseek.scanner.walk.load_arena(root) {
+    .Some(a) => a,
+    .None => return ToolOutput { text: "error: no .bseek/meta.bin found in '${root}' — run bseek -m scan first", is_error: true },
+  }
+  let spans = match bseek.store.span.load_spans(root) {
+    .Some(s) => s,
+    .None => return ToolOutput { text: "error: no .bseek/chunks.bin found in '${root}' — run bseek -m scan first", is_error: true },
+  }
+
+  let out = ""
+  let to_fetch: Vec<u32> = []
+
+  for raw in raw_handles {
+    match bseek.store.span.parse_chunk_handle(raw) {
+      .Some(cid) => {
+        if cid.to_u64() >= spans.records.len() {
+          out.push("# c${cid}: out of range\n")
+        } else if !force && is_chunk_seen(session, cid) {
+          let rec = spans.records[cid.to_u64()]
+          let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+          let end_line = rec.span.start_line + rec.span.line_count - 1
+          out.push("c${cid}|${rel}:${rec.span.start_line}-${end_line}|[UNCHANGED_IN_CONTEXT]\n")
+        } else {
+          to_fetch.push(cid)
+        }
+      },
+      .None => {
+        out.push("# invalid handle '${raw}'\n")
+      },
+    }
+  }
+
+  if to_fetch.len() > 0 {
+    let used = bseek.store.toon.estimate_tokens(out)
+    let rem = if max_tokens > used { max_tokens - used } else { 100 }
+    let body = bseek.store.span.fetch_spans_toon(root, arena, spans, to_fetch, rem)
+    out.push(body)
+    for cid in to_fetch {
+      mark_chunk_seen(mut session, cid)
+    }
+  }
+
+  ToolOutput { text: out, is_error: false }
+}
+
+/// Executes `bseek_query` using an already-provided `sql.Db` layer (enables hermetic `sql.sqlite.Memory` tests).
+pub fn exec_bseek_query_in_db(
+  session: McpSession,
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans: bseek.store.span.SpanStore,
+  args_json: str,
+) -> ToolOutput needs { sql.Db } {
+  let query_text = bseek.mcp.jsonrpc.get_str_or(args_json, "query", "")
+  if query_text.trim().len() == 0 {
+    return ToolOutput { text: "error: missing required 'query' parameter", is_error: true }
+  }
+  let ext_filter = bseek.mcp.jsonrpc.get_str_or(args_json, "ext", "")
+  let limit = bseek.mcp.jsonrpc.get_u32_or(args_json, "limit", 15)
+  let max_tokens = bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 650)
+
+  try {
+    let hits = bseek.search.lexical.query_lexical(query_text, arena, bitmaps, spans, ext_filter, limit)?
+    let toon = bseek.store.toon.format_hits_toon(root, hits, session.seen_chunks, max_tokens)
+    ToolOutput { text: toon, is_error: false }
+  } catch {
+    _ => ToolOutput { text: "error: lexical query failed for '${query_text}'", is_error: true },
+  }
+}
+
+/// Executes `bseek_query` against disk `.bseek/lexical.sqlite`, auto-indexing on first run if absent.
+pub fn exec_bseek_query(
+  session: McpSession,
+  args_json: str,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+  let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path.clone())
+  let db_path = bseek.scanner.walk.join_path(
+    bseek.scanner.walk.join_path(root, ".bseek"),
+    "lexical.sqlite",
+  )
+
+  let loaded_arena = bseek.scanner.walk.load_arena(root)
+  let loaded_spans = bseek.store.span.load_spans(root)
+  let db_exists = std.sys.Fs.exists(db_path) ?? false
+
+  match loaded_arena {
+    .Some(arena) => {
+      match loaded_spans {
+        .Some(spans) => {
+          if db_exists {
+            let bitmaps = match bseek.scanner.walk.load_bitmaps(root) {
+              .Some(b) => b,
+              .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
+            }
+            let out = try {
+              provide { sql.sqlite.Open(db_path, .{}) } {
+                exec_bseek_query_in_db(session, root, arena, bitmaps, spans, args_json)
+              }
+            } catch {
+              _ => ToolOutput { text: "error: failed to open lexical index '${db_path}'", is_error: true },
+            }
+            return out
+          }
+        },
+        .None => {},
+      }
+    },
+    .None => {},
+  }
+
+  // Auto-index workspace on first query so agents get results without a manual scan step.
+  try {
+    let scanned = bseek.scanner.walk.scan_tree(root)?
+    bseek.scanner.walk.save_tier0(root, scanned)?
+    let out = provide { sql.sqlite.Open(db_path, .{}) } {
+      let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+      exec_bseek_query_in_db(session, root, scanned.arena, scanned.bitmaps, spans, args_json)
+    }
+    out
+  } catch {
+    _ => ToolOutput { text: "error: failed to auto-index '${root}' for bseek_query", is_error: true },
+  }
+}
+
+/// Processes a single newline-delimited JSON-RPC 2.0 request and returns `Option<response_json>`.
+pub fn handle_line(
+  mut session: McpSession,
+  line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+  let trimmed = line.trim().clone()
+  if trimmed.len() == 0 {
+    return .None
+  }
+
+  let req = match bseek.mcp.jsonrpc.parse_request(trimmed) {
+    .Some(r) => r,
+    .None => return .Some(bseek.mcp.jsonrpc.err_response("null", -32700, "Parse error")),
+  }
+
+  if req.method == "initialize" {
+    session.initialized = true
+    if req.is_notification {
+      return .None
+    }
+    return .Some(bseek.mcp.jsonrpc.ok_response(req.id_raw, initialize_result_json()))
+  }
+
+  if req.is_notification || req.method.starts_with("notifications/") {
+    return .None
+  }
+
+  if req.method == "ping" {
+    return .Some(bseek.mcp.jsonrpc.ok_response(req.id_raw, "{}"))
+  }
+
+  if req.method == "tools/list" {
+    return .Some(bseek.mcp.jsonrpc.ok_response(req.id_raw, tools_list_result_json()))
+  }
+
+  if req.method == "tools/call" {
+    let tool_name = match bseek.mcp.jsonrpc.get_str_field(req.params_raw, "name") {
+      .Some(n) => n,
+      .None => return .Some(bseek.mcp.jsonrpc.err_response(req.id_raw, -32602, "Missing tool name")),
+    }
+    let args_json = bseek.mcp.jsonrpc.get_raw_or(req.params_raw, "arguments", "{}")
+
+    let res = match tool_name {
+      "bseek_tree" => exec_bseek_tree(mut session, args_json),
+      "bseek_query" => exec_bseek_query(session, args_json),
+      "bseek_span" => exec_bseek_span(mut session, args_json),
+      "bseek_symbol" => exec_bseek_symbol(session, args_json),
+      _ => ToolOutput { text: "error: unknown tool '${tool_name}'", is_error: true },
+    }
+
+    let result_json = bseek.mcp.jsonrpc.tool_text_result(res.text, res.is_error)
+    return .Some(bseek.mcp.jsonrpc.ok_response(req.id_raw, result_json))
+  }
+
+  .Some(bseek.mcp.jsonrpc.err_response(req.id_raw, -32601, "Method not found: ${req.method}"))
+}
+
+/// Runs the persistent MCP stdio server loop until stdin reaches EOF.
+pub fn serve_stdio(
+  root_path: str,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+  let session = new_session(root_path)
+  let pending = ""
+  let done = false
+
+  while !done {
+    let rx = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut rx)?
+    if n == 0 {
+      done = true
+    } else {
+      pending.push(std.text.from_utf8_lossy(rx.view_of()))
+      pending = drain_lines(mut session, pending)?
+    }
+  }
+
+  if pending.trim().len() > 0 {
+    match handle_line(mut session, pending.trim().clone()) {
+      .Some(resp) => std.sys.Stdio.write_out("${resp}\n")?,
+      .None => {},
+    }
+  }
+}
+
+fn drain_lines(
+  mut session: McpSession,
+  pending: str,
+) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+  let pos: u64 = 0
+  let len = pending.len()
+  let last_cut: u64 = 0
+
+  while pos < len {
+    if pending.byte(pos) == 10 {
+      let line = pending[last_cut..pos].clone()
+      match handle_line(mut session, line) {
+        .Some(resp) => std.sys.Stdio.write_out("${resp}\n")?,
+        .None => {},
+      }
+      last_cut = pos + 1
+    }
+    pos = pos + 1
+  }
+
+  if last_cut == 0 {
+    return pending.clone()
+  }
+  if last_cut >= len {
+    return ""
+  }
+  pending[last_cut..len].clone()
+}
+
+fn vec_contains_u32(xs: Vec<u32>, target: u32) -> bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+test "mcp stdio server handles handshake, tools/list, tree, symbol, and session span dedup" {
+  provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    let src = "namespace auth\n\npub fn verify_token(x: str) -> bool {\n  x.len() > 4\n}\n\npub fn refresh_session() -> bool {\n  true\n}\n"
+    std.sys.write_text("repo/src/jwt.blood", src)?
+
+    let scanned = bseek.scanner.walk.scan_tree("repo")?
+    bseek.scanner.walk.save_tier0("repo", scanned)?
+    let fid: u32 = 0
+    let i: u64 = 0
+    while i < scanned.arena.nodes.len() {
+      if bseek.store.arena.node_name(scanned.arena, i.to_u32()) == "jwt.blood" {
+        fid = i.to_u32()
+      }
+      i = i + 1
+    }
+    let chunks = bseek.extract.chunker.chunk_text(fid, "jwt.blood", src, 60)
+    let span_store = bseek.store.span.new_span_store()
+    for ch in chunks {
+      let _ = bseek.store.span.push_chunk(mut span_store, ch.span, ch.kind_id, ch.symbol)
+    }
+    bseek.store.span.save_spans("repo", span_store)?
+
+    let reqs = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
+    reqs.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_tree\",\"arguments\":{\"depth\":2}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_symbol\",\"arguments\":{\"symbol\":\"verify\"}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c1\"]}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c1\"]}}}\n")
+
+    std.sys.Stdio.Capture.feed_text(reqs)
+    serve_stdio("repo")?
+    let out = std.sys.Stdio.Capture.stdout_text()?
+
+    assert contains_ascii_ci(out, "protocolVersion")
+    assert contains_ascii_ci(out, "bseek_symbol")
+    assert contains_ascii_ci(out, "jwt.blood")
+    assert contains_ascii_ci(out, "refresh_session")
+    assert contains_ascii_ci(out, "UNCHANGED_IN_CONTEXT")
+  }
+}
+
+test "mcp bseek_query marks previously fetched span handles as UNCHANGED" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    std.sys.write_text("repo/src/jwt.blood", "namespace auth\n\npub fn verify_token(raw: str) -> bool {\n  raw.len() > 8\n}\n")?
+
+    let scanned = bseek.scanner.walk.scan_tree("repo")?
+    let spans = bseek.search.lexical.index_workspace_lexical("repo", scanned.arena)?
+    let session = new_session("repo")
+
+    let first = exec_bseek_query_in_db(
+      session,
+      "repo",
+      scanned.arena,
+      scanned.bitmaps,
+      spans,
+      "{\"query\":\"verify_token\",\"ext\":\"blood\"}",
+    )
+    assert !first.is_error
+    assert contains_ascii_ci(first.text, "verify_token")
+
+    mark_chunk_seen(mut session, 1)
+    let second = exec_bseek_query_in_db(
+      session,
+      "repo",
+      scanned.arena,
+      scanned.bitmaps,
+      spans,
+      "{\"query\":\"verify_token\",\"ext\":\"blood\"}",
+    )
+    assert !second.is_error
+    assert contains_ascii_ci(second.text, "[UNCHANGED]")
+  }
+}

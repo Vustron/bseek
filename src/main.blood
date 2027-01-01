@@ -133,7 +133,7 @@ pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.
       std.sys.Stdio.write_out(body)?
     },
     "mcp" => {
-      std.sys.Stdio.write_out("bseek mcp: ready for Phase 3 pkg/mcp stdio server\n")?
+      bseek.mcp.server.serve_stdio(args.path)?
     },
     _ => {
       std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | tree | q | span | mcp)\n")?

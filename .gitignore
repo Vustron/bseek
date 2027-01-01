@@ -20,3 +20,6 @@ dist/
 .DS_Store
 Thumbs.db
 *.swp
+
+bseek.exe
+*.patch
