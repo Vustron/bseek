@@ -29,6 +29,9 @@ jobs:
             experimental: true
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental }}
+    env:
+      # Lets Blood download the toolchain pinned in workspace.blood without an interactive prompt (macOS/Linux).
+      BLOOD_TOOLCHAIN_AUTO: '1'
     steps:
       - uses: actions/checkout@v7
 
@@ -42,9 +45,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          irm https://blood-lang.org/install.ps1 | iex
-          $bloodBin = Join-Path $HOME ".blood\bin"
-          if (Test-Path $bloodBin) { Add-Content -Path $env:GITHUB_PATH -Value $bloodBin }
+          # Windows cannot auto-download a pinned toolchain, so install the exact version workspace.blood pins.
+          Invoke-WebRequest https://blood-lang.org/install.ps1 -OutFile install.ps1 -UseBasicParsing
+          ./install.ps1 -Version 0.0.30
+          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          if (-not (Test-Path "$bloodBin\blood.exe")) { throw "blood.exe not found in $bloodBin" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
 
       - name: Fetch dependencies, check, lint, test, and build
         shell: bash
@@ -54,7 +60,7 @@ jobs:
           blood check
           blood lint
           blood test
-          blood build bseek.main -o bseek
+          blood build bseek.main -o "${{ matrix.bin }}"
 
       - name: Package release binary
         if: startsWith(github.ref, 'refs/tags/v')
