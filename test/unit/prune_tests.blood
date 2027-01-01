@@ -1,0 +1,40 @@
+/// Unit tests for Tier-0 `.gitignore` pruning and rolled-up directory sizes.
+namespace bseek.tests.unit.prune
+
+test "is_path_ignored handles root, basename, glob, leading slash, and nested dir rules" {
+  let rules: Vec<str> = ["*.patch", "/bseek.exe", "node_modules/", "**/generated.blood", "./dist/", "vendor"]
+  assert bseek.scanner.prune.is_path_ignored("bseek.exe", rules)
+  assert bseek.scanner.prune.is_path_ignored("fix-lint.patch", rules)
+  assert bseek.scanner.prune.is_path_ignored("pkg/node_modules/", rules)
+  assert bseek.scanner.prune.is_path_ignored("pkg/node_modules/a.js", rules)
+  assert bseek.scanner.prune.is_path_ignored("dist/", rules)
+  assert bseek.scanner.prune.is_path_ignored("dist/out.bin", rules)
+  assert bseek.scanner.prune.is_path_ignored("src/vendor/", rules)
+  assert bseek.scanner.prune.is_path_ignored("src/gen/generated.blood", rules)
+  assert !bseek.scanner.prune.is_path_ignored("src/main.blood", rules)
+  assert !bseek.scanner.prune.is_path_ignored("src/node_modules_helper.blood", rules)
+}
+
+test "scan_tree_pruned skips ignored files and directories during walk and rolls up true source sizes" {
+  provide { std.sys.MemFs } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    std.sys.Fs.make_dir_all("repo/vendor/dep")?
+    std.sys.write_text("repo/.gitignore", "bseek.exe\n*.patch\nvendor/\n")?
+    std.sys.write_text("repo/src/main.blood", "namespace app\n")?
+    std.sys.write_text("repo/bseek.exe", "ignored-binary-payload-bytes")?
+    std.sys.write_text("repo/fix.patch", "diff --git a/x b/x\n")?
+    std.sys.write_text("repo/vendor/dep/huge.blood", "namespace vendored\n")?
+
+    let pruned = bseek.scanner.prune.scan_tree_pruned("repo")?
+    assert pruned.pruned_files == 2
+    assert pruned.pruned_bytes == 47
+    assert pruned.arena.total_bytes == 40
+    assert pruned.bitmaps.counts[1] == 1
+
+    let tree = bseek.store.arena.format_tree_toon(pruned.arena, 3, 10, 400)
+    assert bseek.mcp.server.contains_ascii_ci(tree, "main.blood")
+    assert !bseek.mcp.server.contains_ascii_ci(tree, "bseek.exe")
+    assert !bseek.mcp.server.contains_ascii_ci(tree, "fix.patch")
+    assert !bseek.mcp.server.contains_ascii_ci(tree, "vendor")
+  }
+}

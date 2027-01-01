@@ -1,0 +1,43 @@
+/// Unit tests for HashSlotMap, tombstones, and automatic compaction thresholds.
+namespace bseek.tests.unit.incremental
+
+test "hash slot map stores, overwrites, and resolves keys in O(1) expected probes" {
+  let m = bseek.store.incremental.new_hash_slot_map(8)
+  let k1 = bseek.store.manifest.hash_str_64("src/auth.blood")
+  let k2 = bseek.store.manifest.hash_str_64("src/disk.blood")
+  let k3 = bseek.store.manifest.hash_str_64("src/missing.blood")
+
+  bseek.store.incremental.slot_map_put(mut m, k1, 7)
+  bseek.store.incremental.slot_map_put(mut m, k2, 42)
+  assert bseek.store.incremental.slot_map_get(m, k1) == .Some(7)
+  assert bseek.store.incremental.slot_map_get(m, k2) == .Some(42)
+  assert bseek.store.incremental.slot_map_get(m, k3) == .None
+
+  bseek.store.incremental.slot_map_put(mut m, k1, 99)
+  assert bseek.store.incremental.slot_map_get(m, k1) == .Some(99)
+}
+
+test "should_compact triggers only at >= 32 tombstones and >= 25 percent dead ratio" {
+  assert !bseek.store.incremental.should_compact(10, 5)
+  assert !bseek.store.incremental.should_compact(100, 31)
+  assert !bseek.store.incremental.should_compact(200, 32)
+  assert bseek.store.incremental.should_compact(96, 32)
+  assert bseek.store.incremental.should_compact(0, 32)
+}
+
+test "chunk_stats counts live vs tombstoned slots accurately" {
+  let store = bseek.store.span.new_span_store()
+  let sp = bseek.types.ChunkSpan {
+    file_id: 1,
+    start_byte: 0,
+    end_byte: 10,
+    start_line: 1,
+    line_count: 1,
+  }
+  let _ = bseek.store.span.push_chunk(mut store, sp, 1, "live_fn")
+  let _ = bseek.store.span.push_chunk(mut store, sp, bseek.store.incremental.tombstone_kind(), "")
+  let _ = bseek.store.span.push_chunk(mut store, sp, 2, "LiveType")
+  let stats = bseek.store.incremental.chunk_stats(store)
+  assert stats.live == 2
+  assert stats.tombstones == 1
+}

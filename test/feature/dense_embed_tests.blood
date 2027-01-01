@@ -1,0 +1,41 @@
+/// Feature tests for `.bseek/embed.json`, `.bseek/dense.jsonl` sidecar quantization, and concept-bridge search.
+namespace bseek.tests.feature.dense_embed
+
+test "dense sidecar overrides vector slots while concept bridge matches login to verify_token" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "dense_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text("${root}/src/auth.blood", "namespace auth\n\npub fn verify_token(raw: str) -> bool {\n  raw.len() > 12\n}\n")?
+    std.sys.write_text("${root}/src/disk.blood", "namespace disk\n\npub fn rollup_directory_sizes() -> u64 {\n  4096\n}\n")?
+
+    // Save & reload custom embed.json config
+    let cfg = bseek.search.embed.EmbedConfig {
+      backend: "dense",
+      endpoint: "http://127.0.0.1:11434/api/embeddings",
+      model: "nomic-embed-text",
+      target_dims: 512,
+    }
+    bseek.search.embed.save_embed_config(root, cfg)?
+    let loaded_cfg = bseek.search.embed.load_embed_config(root)
+    assert loaded_cfg.backend == "dense"
+    assert loaded_cfg.model == "nomic-embed-text"
+
+    let pruned = bseek.scanner.prune.scan_tree_pruned(root)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, pruned.arena)?
+    let vecs = bseek.search.vector.build_vector_store(root, pruned.arena, spans)
+
+    // Cross-vocabulary semantic query ("login") matches verify_token via built-in concept bridge
+    let login_hits = bseek.search.vector.query_semantic("login", pruned.arena, pruned.bitmaps, spans, vecs, "blood", 5)
+    assert login_hits.len() >= 1
+    assert login_hits[0].rel_path == "src/auth.blood"
+
+    // Apply .bseek/dense.jsonl sidecar matching by path + symbol
+    std.sys.Fs.make_dir_all("${root}/.bseek")?
+    let sidecar = "{\"path\":\"src/auth.blood\",\"symbol\":\"verify_token\",\"embedding\":[0.9,-0.2,0.5,0.1]}\n"
+    std.sys.write_text("${root}/.bseek/dense.jsonl", sidecar)?
+    let stats = bseek.search.embed.apply_dense_sidecar(root, pruned.arena, spans, mut vecs)
+    assert stats.applied == 1
+    assert stats.skipped == 0
+    assert bseek.mcp.server.contains_ascii_ci(bseek.search.embed.active_backend_label(root, loaded_cfg), "dense-sidecar")
+  }
+}

@@ -1,0 +1,81 @@
+/// Unit tests for dense embedding JSON parsing, fixed-point quantization, and concept expansion.
+namespace bseek.tests.unit.embed
+
+test "parse_f64_micro handles decimals, negatives, exponents, and rejects malformed tokens" {
+  assert bseek.search.embed.parse_f64_micro("0.125") == .Some(125000)
+  assert bseek.search.embed.parse_f64_micro("-0.042") == .Some(-42000)
+  assert bseek.search.embed.parse_f64_micro("1.5e-2") == .Some(15000)
+  assert bseek.search.embed.parse_f64_micro("-2E+1") == .Some(-20000000)
+  assert bseek.search.embed.parse_f64_micro("+0") == .Some(0)
+  assert bseek.search.embed.parse_f64_micro("abc") == .None
+  assert bseek.search.embed.parse_f64_micro("1.2e") == .None
+  assert bseek.search.embed.parse_f64_micro("1.2e-") == .None
+  assert bseek.search.embed.parse_f64_micro("1.2.3") == .None
+}
+
+test "parse_embedding_response_json parses Ollama and OpenAI payloads and builds requests" {
+  let ollama_resp = "{\"embedding\":[0.5,-0.25,1.0e-1]}"
+  match bseek.search.embed.parse_embedding_response_json(ollama_resp) {
+    .Some(v) => {
+      assert v.len() == 3
+      assert v[0] == 500000
+      assert v[1] == -250000
+      assert v[2] == 100000
+    },
+    .None => assert false,
+  }
+
+  let openai_resp = "{\"data\":[{\"index\":0,\"embedding\":[0.2,-0.8,0.4]}]}"
+  match bseek.search.embed.parse_embedding_response_json(openai_resp) {
+    .Some(v) => {
+      assert v.len() == 3
+      assert v[1] == -800000
+    },
+    .None => assert false,
+  }
+
+  let ollama_cfg = bseek.search.embed.default_config()
+  let ollama_req = bseek.search.embed.build_embedding_request_json(ollama_cfg, "verify_token")
+  assert bseek.mcp.server.contains_ascii_ci(ollama_req, "\"prompt\"")
+
+  let openai_cfg = bseek.search.embed.EmbedConfig {
+    backend: "dense",
+    endpoint: "http://127.0.0.1:8080/v1/embeddings",
+    model: "bge-small",
+    target_dims: 512,
+  }
+  let openai_req = bseek.search.embed.build_embedding_request_json(openai_cfg, "verify_token")
+  assert bseek.mcp.server.contains_ascii_ci(openai_req, "\"input\"")
+}
+
+test "quantize_dense_to_i8 pads 384-dim and truncates 768-dim vectors into 512 signed lanes" {
+  let v384: Vec<i64> = []
+  let i: u64 = 0
+  while i < 384 {
+    v384.push(if i == 0 { 1000000 } else if i == 1 { -500000 } else { 0 })
+    i = i + 1
+  }
+  let q384 = bseek.search.embed.quantize_dense_to_i8(v384)
+  assert q384.len() == 512
+  assert q384[0] == 127
+  assert q384[1] == -63
+  assert q384[511] == 0
+
+  let v768: Vec<i64> = []
+  let j: u64 = 0
+  while j < 768 {
+    v768.push(if j == 10 { 400000 } else { 0 })
+    j = j + 1
+  }
+  let q768 = bseek.search.embed.quantize_dense_to_i8(v768)
+  assert q768.len() == 512
+  assert q768[10] == 127
+}
+
+test "concept bridge links cross-vocabulary terms like login and verify_token" {
+  let login_ck = bseek.search.embed.expand_concepts("login")
+  let verify_ck = bseek.search.embed.expand_concepts("verify")
+  assert login_ck.len() == 1
+  assert verify_ck.len() == 1
+  assert login_ck[0] == verify_ck[0]
+}

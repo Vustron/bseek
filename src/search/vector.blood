@@ -163,6 +163,10 @@ fn accumulate_text_features(mut acc: Vec<i64>, text: str, base_weight: i64) {
       seen.push(tok.clone())
       let tlen = tok.len()
       project_feature(mut acc, "w:${tok}", base_weight * 5)
+      let concepts = bseek.search.embed.expand_concepts(tok)
+      for ck in concepts {
+        project_feature(mut acc, "k:${ck}", base_weight * 6)
+      }
 
       // Prefix stems capture English & identifier morphology (quant -> quantized/quantization)
       if tlen >= 4 {
@@ -276,6 +280,47 @@ pub fn push_vector(mut store: VectorStore, vec_i8: Vec<i64>) {
   }
   store.norm_sq.push(nsq)
   store.chunk_count = store.chunk_count + 1
+}
+
+/// Overwrites the packed 512-dim Int8 vector at slot `cid` and updates its squared L2 norm.
+pub fn set_vector_at(mut store: VectorStore, cid: u64, vec_i8: Vec<i64>) {
+  if cid >= store.chunk_count.to_u64() {
+    return
+  }
+  let word_base = cid * words_per_vec()
+  let nsq: u64 = 0
+  let w: u64 = 0
+  while w < words_per_vec() {
+    let base = w * 4
+    let v0 = vec_i8[base]
+    let v1 = vec_i8[base + 1]
+    let v2 = vec_i8[base + 2]
+    let v3 = vec_i8[base + 3]
+
+    nsq = nsq + (v0 * v0).to_u64() + (v1 * v1).to_u64() + (v2 * v2).to_u64() + (v3 * v3).to_u64()
+
+    let b0 = (v0 + 128).to_u32() & 255
+    let b1 = (v1 + 128).to_u32() & 255
+    let b2 = (v2 + 128).to_u32() & 255
+    let b3 = (v3 + 128).to_u32() & 255
+    store.words[word_base + w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    w = w + 1
+  }
+  store.norm_sq[cid] = nsq
+}
+
+/// Clears a tombstoned vector slot so it consumes zero similarity weight until compaction.
+pub fn zero_vector_at(mut store: VectorStore, cid: u64) {
+  if cid >= store.chunk_count.to_u64() {
+    return
+  }
+  let word_base = cid * words_per_vec()
+  let w: u64 = 0
+  while w < words_per_vec() {
+    store.words[word_base + w] = 2155905152
+    w = w + 1
+  }
+  store.norm_sq[cid] = 0
 }
 
 /// Builds a `VectorStore` aligned 1:1 with `spans.records` by reading text chunks once from disk.
@@ -493,6 +538,10 @@ pub fn query_semantic(
   let cid: u64 = 0
   while cid < total {
     let rec = spans.records[cid]
+    if bseek.store.incremental.is_tombstone(rec) {
+      cid = cid + 1
+      continue
+    }
     if !use_mask || bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id) {
       let sc = score_chunk_i8(q_vec, q_norm_sq, vectors, cid)
       if sc >= 50 {

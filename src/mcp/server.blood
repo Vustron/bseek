@@ -117,10 +117,10 @@ pub fn exec_bseek_tree(
     },
     .None => {
       try {
-        let scanned = bseek.scanner.walk.scan_tree(root)?
-        let view = bseek.store.arena.format_tree_toon(scanned.arena, depth, top.to_u64(), max_tokens)
+        let pruned = bseek.scanner.prune.scan_tree_pruned(root)?
+        let view = bseek.store.arena.format_tree_toon(pruned.arena, depth, top.to_u64(), max_tokens)
         let _ = try {
-          bseek.scanner.walk.save_tier0(root, scanned)?
+          bseek.scanner.prune.save_tier0_pruned(root, pruned)?
           true
         } catch {
           std.sys.IoError { .. } => false,
@@ -174,6 +174,10 @@ pub fn exec_bseek_symbol(
   while idx < spans.records.len() {
     let cid = idx.to_u32()
     let rec = spans.records[idx]
+    if bseek.store.incremental.is_tombstone(rec) {
+      idx = idx + 1
+      continue
+    }
     if !use_mask || bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id) {
       let sym = bseek.store.span.chunk_symbol(spans, cid)
       if contains_ascii_ci(sym, query_sym) {
@@ -209,7 +213,7 @@ pub fn exec_bseek_symbol(
   while sidx < spans.records.len() {
     let cid = sidx.to_u32()
     let rec = spans.records[sidx]
-    if vec_contains_u32(matched_files, rec.span.file_id) && !vec_contains_u32(matched_ids, cid) {
+    if !bseek.store.incremental.is_tombstone(rec) && vec_contains_u32(matched_files, rec.span.file_id) && !vec_contains_u32(matched_ids, cid) {
       let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
       let sym = bseek.store.span.chunk_symbol(spans, cid)
       let kind = bseek.extract.chunker.kind_label(rec.kind_id)
@@ -269,6 +273,8 @@ pub fn exec_bseek_span(
       .Some(cid) => {
         if cid.to_u64() >= spans.records.len() {
           out.push("# c${cid}: out of range\n")
+        } else if bseek.store.incremental.is_tombstone(spans.records[cid.to_u64()]) {
+          out.push("# c${cid}: deleted/stale\n")
         } else if !force && is_chunk_seen(session, cid) {
           let rec = spans.records[cid.to_u64()]
           let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
@@ -355,7 +361,27 @@ fn try_cached_query(
   .Some(out)
 }
 
-/// Executes `bseek_query` against `.bseek/`, automatically refreshing stale indexes when workspace files change.
+fn prune_seen_chunks(mut session: McpSession, dropped: Vec<u32>) {
+  if dropped.len() == 0 {
+    return
+  }
+  let kept: Vec<u32> = []
+  for id in session.seen_chunks {
+    let is_dropped = for d in dropped {
+      if d == id {
+        break true
+      }
+    } else {
+      false
+    }
+    if !is_dropped {
+      kept.push(id)
+    }
+  }
+  session.seen_chunks = kept
+}
+
+/// Executes `bseek_query` against `.bseek/`, incrementally patching dirty files and preserving unchanged dedup handles.
 pub fn exec_bseek_query(
   mut session: McpSession,
   args_json: str,
@@ -367,34 +393,17 @@ pub fn exec_bseek_query(
   )
 
   try {
-    let scanned = bseek.scanner.walk.scan_tree(root)?
-    let curr_manifest = bseek.store.manifest.from_arena(scanned.arena)
-    let is_fresh = match bseek.store.manifest.load_manifest(root) {
-      .Some(prev) => {
-        let delta = bseek.store.manifest.diff_manifests(prev, curr_manifest)
-        !delta.is_dirty
-      },
-      .None => false,
+    let report = bseek.store.incremental.sync_workspace(root, false)?
+    if report.mode == "full" || report.mode == "compact" {
+      session.seen_chunks = []
+    } else if report.mode == "incremental" {
+      prune_seen_chunks(mut session, report.dropped_chunk_ids)
     }
 
-    if is_fresh {
-      match try_cached_query(session, root, db_path, args_json)? {
-        .Some(cached_out) => return cached_out,
-        .None => {},
-      }
+    match try_cached_query(session, root, db_path, args_json)? {
+      .Some(cached_out) => cached_out,
+      .None => ToolOutput { text: "error: index artifacts missing after sync in '${root}'", is_error: true },
     }
-
-    // Workspace is new or dirty: rebuild Tier-0, contentless FTS5, Int8 vectors, and manifest.
-    session.seen_chunks = []
-    bseek.scanner.walk.save_tier0(root, scanned)?
-    let out = provide { sql.sqlite.Open(db_path, .{}) } {
-      let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
-      let vecs = bseek.search.vector.build_vector_store(root, scanned.arena, spans)
-      bseek.search.vector.save_vectors(root, vecs)?
-      bseek.store.manifest.save_manifest(root, curr_manifest)?
-      exec_bseek_query_in_db(session, root, scanned.arena, scanned.bitmaps, spans, .Some(vecs), args_json)?
-    }
-    out
   } catch {
     std.sys.IoError { .. } => ToolOutput { text: "error: failed to sync index for '${root}' during bseek_query", is_error: true },
     _ => ?,

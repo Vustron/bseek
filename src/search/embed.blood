@@ -1,0 +1,522 @@
+/// Dense neural embedding backend (Ollama/OpenAI JSON codec, sidecar loader, and concept bridge).
+namespace bseek.search.embed
+
+/// Configuration persisted in `.bseek/embed.json` controlling dense vs built-in Int8 embeddings.
+pub struct EmbedConfig {
+  pub backend: str,
+  pub endpoint: str,
+  pub model: str,
+  pub target_dims: u32,
+}
+
+/// One parsed dense embedding record from `.bseek/dense.jsonl`, quantized into 512 signed Int8 lanes.
+pub struct DenseSidecarEntry {
+  pub has_chunk_id: bool,
+  pub chunk_id: u32,
+  pub rel_path: str,
+  pub symbol: str,
+  pub vec_i8: Vec<i64>,
+}
+
+/// Summary returned after applying `.bseek/dense.jsonl` into `.bseek/vectors.i8`.
+@derive(Copy, Eq, Show)
+pub struct DenseApplyStats {
+  pub applied: u32,
+  pub skipped: u32,
+}
+
+/// Default local embedding config (zero-GPU built-in 512-dim Int8 with concept bridge).
+pub fn default_config() -> EmbedConfig {
+  EmbedConfig {
+    backend: "int8",
+    endpoint: "http://127.0.0.1:11434/api/embeddings",
+    model: "nomic-embed-text",
+    target_dims: bseek.search.vector.vector_dims().to_u32(),
+  }
+}
+
+/// Encodes `EmbedConfig` as compact JSON for `.bseek/embed.json`.
+pub fn encode_config_json(cfg: EmbedConfig) -> str {
+  let b = bseek.mcp.jsonrpc.json_string(cfg.backend)
+  let ep = bseek.mcp.jsonrpc.json_string(cfg.endpoint)
+  let m = bseek.mcp.jsonrpc.json_string(cfg.model)
+  "{\"backend\":${b},\"endpoint\":${ep},\"model\":${m},\"target_dims\":${cfg.target_dims}}"
+}
+
+/// Saves `.bseek/embed.json` inside `root/.bseek/`.
+pub fn save_embed_config(root: str, cfg: EmbedConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+  let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
+  std.sys.Fs.make_dir_all(idx_dir)?
+  let body = encode_config_json(cfg)
+  std.sys.write_text(bseek.scanner.walk.join_path(idx_dir, "embed.json"), "${body}\n")?
+}
+
+/// Loads `.bseek/embed.json` if present, otherwise returns `default_config()`.
+pub fn load_embed_config(root: str) -> EmbedConfig needs { std.sys.Fs } {
+  let cfg_path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "embed.json")
+  let exists = std.sys.Fs.exists(cfg_path) ?? false
+  if !exists {
+    return default_config()
+  }
+  let buf = std.bytes.Bytes.new()
+  let ok = try {
+    std.sys.Fs.read_into(cfg_path, mut buf)?
+    true
+  } catch {
+    std.sys.IoError { .. } => false,
+  }
+  if !ok {
+    return default_config()
+  }
+  let text = std.text.from_utf8_lossy(buf.view_of())
+  let def = default_config()
+  let backend = bseek.mcp.jsonrpc.get_str_or(text, "backend", def.backend)
+  let endpoint = bseek.mcp.jsonrpc.get_str_or(text, "endpoint", def.endpoint)
+  let model = bseek.mcp.jsonrpc.get_str_or(text, "model", def.model)
+  let dims = bseek.mcp.jsonrpc.get_u32_or(text, "target_dims", def.target_dims)
+  EmbedConfig {
+    backend: backend,
+    endpoint: endpoint,
+    model: model,
+    target_dims: dims,
+  }
+}
+
+/// Formats an HTTP JSON request body for Ollama (`/api/embeddings`) or OpenAI-compatible (`/v1/embeddings`).
+pub fn build_embedding_request_json(cfg: EmbedConfig, text: str) -> str {
+  let model_j = bseek.mcp.jsonrpc.json_string(cfg.model)
+  let text_j = bseek.mcp.jsonrpc.json_string(text)
+  let is_openai = bseek.mcp.server.contains_ascii_ci(cfg.endpoint, "/v1/")
+  if is_openai {
+    return "{\"model\":${model_j},\"input\":${text_j}}"
+  }
+  "{\"model\":${model_j},\"prompt\":${text_j}}"
+}
+
+/// Maps code and natural-language synonyms to shared canonical concept keys for cross-vocabulary recall.
+/// Enables queries like "login" -> "verify_token" even when no neural sidecar is loaded.
+pub fn expand_concepts(tok: str) -> Vec<str> {
+  let out: Vec<str> = []
+  match tok {
+    "login" | "signin" | "logout" | "auth" | "authenticate" | "authentication" | "authorize" | "verify" | "token" | "jwt" | "session" | "credential" | "credentials" | "oauth" | "password" | "bearer" => {
+      out.push("c_auth")
+    },
+    "search" | "query" | "find" | "lookup" | "retrieve" | "retrieval" | "rank" | "ranking" | "bm25" | "fts" | "lexical" | "keyword" => {
+      out.push("c_search")
+    },
+    "persist" | "persistence" | "save" | "load" | "store" | "storage" | "write" | "read" | "encode" | "decode" | "serialize" | "binary" | "disk" | "slab" | "mmap" => {
+      out.push("c_persist")
+    },
+    "tree" | "folder" | "folders" | "directory" | "directories" | "dir" | "rollup" | "size" | "sizes" | "wiztree" | "walk" | "scan" => {
+      out.push("c_tree")
+    },
+    "filter" | "filtering" | "bitmap" | "bitmaps" | "bitmask" | "mask" | "bucket" | "buckets" | "extension" | "ignore" | "gitignore" | "exclude" | "prune" | "pruning" => {
+      out.push("c_filter")
+    },
+    "dedup" | "deduplicate" | "deduplication" | "unchanged" | "seen" | "context" | "budget" | "toon" | "compact" | "progressive" => {
+      out.push("c_dedup")
+    },
+    "embed" | "embedding" | "embeddings" | "vector" | "vectors" | "semantic" | "dense" | "quantize" | "quantized" | "quantization" | "int8" | "cosine" | "similarity" | "ollama" | "onnx" | "gguf" | "nomic" | "bge" => {
+      out.push("c_embed")
+    },
+    "sync" | "incremental" | "dirty" | "manifest" | "fingerprint" | "mtime" | "delta" | "patch" | "tombstone" | "tombstones" | "stale" | "refresh" => {
+      out.push("c_sync")
+    },
+    "error" | "errors" | "fail" | "failure" | "invalid" | "missing" | "report" => {
+      out.push("c_error")
+    },
+    "benchmark" | "benchmarks" | "bench" | "latency" | "throughput" | "perf" | "timing" => {
+      out.push("c_bench")
+    },
+    _ => {},
+  }
+  out
+}
+
+/// Parses one JSON float/integer token into signed micro-units (`1.0 == 1_000_000`) with zero float casts.
+pub fn parse_f64_micro(raw_token: str) -> Option<i64> {
+  let s = raw_token.trim()
+  let len = s.len()
+  if len == 0 {
+    return .None
+  }
+  let pos: u64 = 0
+  let neg = false
+  if s.byte(pos) == 45 {
+    neg = true
+    pos = pos + 1
+  } else if s.byte(pos) == 43 {
+    pos = pos + 1
+  }
+  if pos >= len {
+    return .None
+  }
+
+  let int_part: i64 = 0
+  let frac_part: i64 = 0
+  let frac_digits: u32 = 0
+  let saw_digit = false
+  let in_frac = false
+  let saw_exp = false
+
+  while pos < len {
+    let b = s.byte(pos)
+    if b >= 48 && b <= 57 {
+      saw_digit = true
+      let d = (b - 48).to_i64()
+      if !in_frac {
+        if int_part < 100000 {
+          int_part = (int_part * 10) + d
+        }
+      } else if frac_digits < 6 {
+        frac_part = (frac_part * 10) + d
+        frac_digits = frac_digits + 1
+      }
+      pos = pos + 1
+    } else if b == 46 && !in_frac {
+      in_frac = true
+      pos = pos + 1
+    } else if b == 101 || b == 69 {
+      saw_exp = true
+      pos = pos + 1
+      break
+    } else {
+      return .None
+    }
+  }
+
+  if !saw_digit {
+    return .None
+  }
+
+  while frac_digits < 6 {
+    frac_part = frac_part * 10
+    frac_digits = frac_digits + 1
+  }
+
+  let value = (int_part * 1000000) + frac_part
+
+  if saw_exp {
+    if pos >= len {
+      return .None
+    }
+    let exp_neg = false
+    if s.byte(pos) == 45 {
+      exp_neg = true
+      pos = pos + 1
+    } else if s.byte(pos) == 43 {
+      pos = pos + 1
+    }
+    if pos >= len {
+      return .None
+    }
+    let exp: u32 = 0
+    while pos < len {
+      let eb = s.byte(pos)
+      if eb < 48 || eb > 57 {
+        return .None
+      }
+      if exp < 20 {
+        exp = (exp * 10) + (eb - 48).to_u32()
+      }
+      pos = pos + 1
+    }
+    let k: u32 = 0
+    while k < exp {
+      if exp_neg {
+        value = value / 10
+      } else if value < 1000000000000 {
+        value = value * 10
+      } else {
+        value = 1000000000000
+      }
+      k = k + 1
+    }
+  }
+
+  if value > 1000000000000 {
+    value = 1000000000000
+  }
+  if neg { .Some(-value) } else { .Some(value) }
+}
+
+fn parse_number_array(arr_json: str) -> Option<Vec<i64>> {
+  let len = arr_json.len()
+  let p: u64 = 0
+  while p < len && (arr_json.byte(p) == 32 || arr_json.byte(p) == 9 || arr_json.byte(p) == 10 || arr_json.byte(p) == 13) {
+    p = p + 1
+  }
+  if p >= len || arr_json.byte(p) != 91 {
+    return .None
+  }
+  p = p + 1
+
+  let out: Vec<i64> = []
+  let tok_start = p
+  while p < len {
+    let b = arr_json.byte(p)
+    if b == 44 || b == 93 {
+      let slice = arr_json[tok_start..p].trim()
+      if slice.len() > 0 {
+        match parse_f64_micro(slice) {
+          .Some(v) => out.push(v),
+          .None => return .None,
+        }
+      }
+      if b == 93 {
+        if out.len() == 0 {
+          return .None
+        }
+        return .Some(out)
+      }
+      tok_start = p + 1
+    }
+    p = p + 1
+  }
+  .None
+}
+
+fn first_object_in_array(arr_json: str) -> Option<str> {
+  let len = arr_json.len()
+  let i: u64 = 0
+  while i < len && arr_json.byte(i) != 123 {
+    i = i + 1
+  }
+  if i >= len {
+    return .None
+  }
+  let start = i
+  let depth: u32 = 0
+  let in_str = false
+  let esc = false
+  while i < len {
+    let b = arr_json.byte(i)
+    if in_str {
+      if esc {
+        esc = false
+      } else if b == 92 {
+        esc = true
+      } else if b == 34 {
+        in_str = false
+      }
+    } else if b == 34 {
+      in_str = true
+    } else if b == 123 {
+      depth = depth + 1
+    } else if b == 125 {
+      if depth == 0 {
+        return .None
+      }
+      depth = depth - 1
+      if depth == 0 {
+        return .Some(arr_json[start..(i + 1)].clone())
+      }
+    }
+    i = i + 1
+  }
+  .None
+}
+
+/// Parses either Ollama (`{"embedding":[...]}`) or OpenAI (`{"data":[{"embedding":[...]}]}`) JSON.
+pub fn parse_embedding_response_json(json: str) -> Option<Vec<i64>> {
+  match bseek.mcp.jsonrpc.get_raw_field(json, "embedding") {
+    .Some(arr) => return parse_number_array(arr),
+    .None => {},
+  }
+  match bseek.mcp.jsonrpc.get_raw_field(json, "data") {
+    .Some(data_arr) => {
+      match first_object_in_array(data_arr) {
+        .Some(first_obj) => {
+          match bseek.mcp.jsonrpc.get_raw_field(first_obj, "embedding") {
+            .Some(arr) => parse_number_array(arr),
+            .None => .None,
+          }
+        },
+        .None => .None,
+      }
+    },
+    .None => .None,
+  }
+}
+
+/// Fits a dense vector of any dimension (e.g. 384 bge-small, 768 nomic-embed-text) into 512 Int8 lanes.
+/// Dimensions > 512 are Matryoshka-truncated; dimensions < 512 are zero-padded to preserve dot products.
+pub fn quantize_dense_to_i8(raw_micro: Vec<i64>) -> Vec<i64> {
+  let target = bseek.search.vector.vector_dims()
+  let take_n = if raw_micro.len() < target { raw_micro.len() } else { target }
+
+  let max_abs: i64 = 0
+  let i: u64 = 0
+  while i < take_n {
+    let v = raw_micro[i]
+    let a = if v < 0 { -v } else { v }
+    if a > max_abs {
+      max_abs = a
+    }
+    i = i + 1
+  }
+
+  let out: Vec<i64> = []
+  let d: u64 = 0
+  while d < target {
+    if d < take_n && max_abs > 0 {
+      let scaled = (raw_micro[d] * 127) / max_abs
+      let clamped = if scaled > 127 {
+        127
+      } else if scaled < -127 {
+        -127
+      } else {
+        scaled
+      }
+      out.push(clamped)
+    } else {
+      out.push(0)
+    }
+    d = d + 1
+  }
+  out
+}
+
+/// Loads optional `.bseek/dense.jsonl` sidecar embeddings produced by Ollama/llama.cpp/ONNX scripts.
+pub fn load_dense_sidecar(root: str) -> Vec<DenseSidecarEntry> needs { std.sys.Fs } {
+  let entries: Vec<DenseSidecarEntry> = []
+  let path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "dense.jsonl")
+  let exists = std.sys.Fs.exists(path) ?? false
+  if !exists {
+    return entries
+  }
+  let buf = std.bytes.Bytes.new()
+  let ok = try {
+    std.sys.Fs.read_into(path, mut buf)?
+    true
+  } catch {
+    std.sys.IoError { .. } => false,
+  }
+  if !ok {
+    return entries
+  }
+
+  let text = std.text.from_utf8_lossy(buf.view_of())
+  let len = text.len()
+  let start: u64 = 0
+  let i: u64 = 0
+  while i <= len {
+    let at_end = i == len
+    if at_end || text.byte(i) == 10 {
+      let line = text[start..i].trim()
+      if line.len() > 2 {
+        match parse_embedding_response_json(line) {
+          .Some(raw_vec) => {
+            let q = quantize_dense_to_i8(raw_vec)
+            let cid_opt = bseek.mcp.jsonrpc.get_u32_field(line, "chunk_id")
+            let has_cid = match cid_opt {
+              .Some(_) => true,
+              .None => false,
+            }
+            let cid = match cid_opt {
+              .Some(c) => c,
+              .None => 0,
+            }
+            let rel_path = bseek.mcp.jsonrpc.get_str_or(line, "path", "")
+            let symbol = bseek.mcp.jsonrpc.get_str_or(line, "symbol", "")
+            entries.push(DenseSidecarEntry {
+              has_chunk_id: has_cid,
+              chunk_id: cid,
+              rel_path: rel_path,
+              symbol: symbol,
+              vec_i8: q,
+            })
+          },
+          .None => {},
+        }
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  entries
+}
+
+/// Applies `.bseek/dense.jsonl` sidecar vectors onto matching live chunks in `vectors`.
+pub fn apply_dense_sidecar(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  spans: bseek.store.span.SpanStore,
+  mut vectors: bseek.search.vector.VectorStore,
+) -> DenseApplyStats needs { std.sys.Fs } {
+  let entries = load_dense_sidecar(root)
+  if entries.len() == 0 {
+    return DenseApplyStats { applied: 0, skipped: 0 }
+  }
+
+  let applied: u32 = 0
+  let skipped: u32 = 0
+  for entry in entries {
+    let target_cid: Option<u32> = if entry.has_chunk_id {
+      if entry.chunk_id.to_u64() < spans.records.len() && entry.chunk_id < vectors.chunk_count {
+        .Some(entry.chunk_id)
+      } else {
+        .None
+      }
+    } else if entry.rel_path.len() > 0 {
+      find_chunk_by_path_symbol(arena, spans, entry.rel_path, entry.symbol)
+    } else {
+      .None
+    }
+
+    match target_cid {
+      .Some(cid) => {
+        if spans.records[cid.to_u64()].kind_id == 65535 {
+          skipped = skipped + 1
+        } else {
+          let vec_copy: Vec<i64> = []
+          for lane in entry.vec_i8 {
+            vec_copy.push(lane)
+          }
+          bseek.search.vector.set_vector_at(mut vectors, cid.to_u64(), vec_copy)
+          applied = applied + 1
+        }
+      },
+      .None => {
+        skipped = skipped + 1
+      },
+    }
+  }
+  DenseApplyStats { applied: applied, skipped: skipped }
+}
+
+fn find_chunk_by_path_symbol(
+  arena: bseek.store.arena.FileArena,
+  spans: bseek.store.span.SpanStore,
+  target_path: str,
+  target_symbol: str,
+) -> Option<u32> {
+  let i: u64 = 0
+  while i < spans.records.len() {
+    let rec = spans.records[i]
+    if rec.kind_id != 65535 {
+      let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+      if rel == target_path {
+        if target_symbol.len() == 0 {
+          return .Some(i.to_u32())
+        }
+        let sym = bseek.store.span.chunk_symbol(spans, i.to_u32())
+        if sym == target_symbol {
+          return .Some(i.to_u32())
+        }
+      }
+    }
+    i = i + 1
+  }
+  .None
+}
+
+/// Returns active backend label ("dense-sidecar(...)" when `.bseek/dense.jsonl` exists, else cfg.backend).
+pub fn active_backend_label(root: str, cfg: EmbedConfig) -> str needs { std.sys.Fs } {
+  let sidecar = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "dense.jsonl")
+  let has_sidecar = std.sys.Fs.exists(sidecar) ?? false
+  if has_sidecar {
+    return "dense-sidecar(${cfg.model})"
+  }
+  "${cfg.backend}+concepts"
+}

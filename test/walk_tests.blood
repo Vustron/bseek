@@ -13,7 +13,7 @@ test "recursive scan indexes nested files, rolls up sizes, and persists meta.bin
     assert scanned.bitmaps.counts[4] == 1
     assert scanned.arena.total_bytes > 0
 
-    bseek.scanner.walk.save_tier0("repo", scanned)?
+    bseek.scanner.walk.save_tier0("repo", scanned.arena, scanned.bitmaps)?
     match bseek.scanner.walk.load_arena("repo") {
       .Some(loaded) => assert loaded.nodes.len() == scanned.arena.nodes.len(),
       .None => assert false,

@@ -1,0 +1,134 @@
+/// Nanosecond benchmark suite using `std.perf.now_ns()` covering scan, patch, vector, and hash stages.
+namespace bseek.bench.suite
+
+/// Measured nanosecond timings from one synthetic multi-file benchmark pass.
+@derive(Copy, Eq, Show)
+pub struct BenchReport {
+  pub file_count: u32,
+  pub chunk_count: u32,
+  pub prune_scan_ns: u64,
+  pub full_index_ns: u64,
+  pub inc_patch_ns: u64,
+  pub sem_query_ns: u64,
+  pub hash_lookup_ns: u64,
+  pub inc_reindexed_chunks: u32,
+}
+
+fn elapsed_ns(t0: u64, t1: u64) -> u64 {
+  if t1 > t0 { t1 - t0 } else { 0 }
+}
+
+/// Runs the synthetic multi-file benchmark suite inside `std.sys.MemFs` + `sql.sqlite.Memory`.
+pub fn run_all_benchmarks(file_count: u32) -> BenchReport needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+  let root = "bench_repo"
+  let report = provide { std.sys.MemFs, sql.sqlite.Memory } {
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text("${root}/.gitignore", "bseek.exe\n*.patch\ndist/\n")?
+    std.sys.write_text("${root}/bseek.exe", "ignored-binary-payload-bytes")?
+
+    let i: u32 = 0
+    while i < file_count {
+      let body = "/// Auth module ${i} handling login token verification and session state.\nnamespace mod_${i}\n\npub fn verify_token_${i}(raw: str) -> bool {\n  raw.len() > ${i}\n}\n\npub fn rollup_sizes_${i}() -> u64 {\n  4096\n}\n"
+      std.sys.write_text("${root}/src/m_${i}.blood", body)?
+      i = i + 1
+    }
+
+    // 1. Tier-0 scan + .gitignore pruning
+    let t0 = std.perf.now_ns()
+    let pruned = bseek.scanner.prune.scan_tree_pruned(root)?
+    let t1 = std.perf.now_ns()
+
+    // 2. Full Tier-1 + Tier-2 build
+    let t2 = std.perf.now_ns()
+    let prev_manifest = bseek.store.manifest.from_arena(pruned.arena)
+    let spans = bseek.search.lexical.index_workspace_lexical(root, pruned.arena)?
+    let vecs = bseek.search.vector.build_vector_store(root, pruned.arena, spans)
+    let t3 = std.perf.now_ns()
+
+    // 3. Single-file edit + per-file incremental patch
+    let updated = "/// Updated login verification handler.\nnamespace mod_0\n\npub fn verify_token_0_v2(raw: str) -> bool {\n  raw.len() > 24\n}\n"
+    std.sys.write_text("${root}/src/m_0.blood", updated)?
+    let pruned2 = bseek.scanner.prune.scan_tree_pruned(root)?
+    let curr_manifest = bseek.store.manifest.from_arena(pruned2.arena)
+    let delta = bseek.store.manifest.diff_manifests(prev_manifest, curr_manifest)
+
+    let t4 = std.perf.now_ns()
+    let inc = bseek.store.incremental.patch_workspace_in_db(
+      root,
+      prev_manifest,
+      curr_manifest,
+      pruned.arena,
+      pruned2.arena,
+      mut spans,
+      mut vecs,
+      delta,
+      pruned2.pruned_files,
+      "int8+concepts",
+    )?
+    let t5 = std.perf.now_ns()
+
+    // 4. Reload updated spans/vectors and benchmark 512-dim Int8 semantic query
+    let live_spans = match bseek.store.span.load_spans(root) {
+      .Some(s) => s,
+      .None => bseek.store.span.new_span_store(),
+    }
+    let live_vecs = match bseek.search.vector.load_vectors(root) {
+      .Some(v) => v,
+      .None => bseek.search.vector.new_vector_store(),
+    }
+    let t6 = std.perf.now_ns()
+    let _hits = bseek.search.vector.query_semantic(
+      "login session verification",
+      pruned2.arena,
+      pruned2.bitmaps,
+      live_spans,
+      live_vecs,
+      "blood",
+      10,
+    )
+    let t7 = std.perf.now_ns()
+
+    // 5. HashSlotMap lookup throughput (512 probes)
+    let hmap = bseek.store.incremental.new_hash_slot_map(file_count.to_u64())
+    let k: u64 = 0
+    while k < file_count.to_u64() {
+      bseek.store.incremental.slot_map_put(mut hmap, bseek.store.manifest.hash_str_64("src/m_${k}.blood"), k)
+      k = k + 1
+    }
+    let t8 = std.perf.now_ns()
+    let found: u64 = 0
+    let p: u64 = 0
+    while p < 512 {
+      let idx = p % file_count.to_u64()
+      match bseek.store.incremental.slot_map_get(hmap, bseek.store.manifest.hash_str_64("src/m_${idx}.blood")) {
+        .Some(v) => { found = found + v },
+        .None => {},
+      }
+      p = p + 1
+    }
+    let t9 = std.perf.now_ns()
+    let _keep = found
+
+    BenchReport {
+      file_count: file_count,
+      chunk_count: inc.live_chunks,
+      prune_scan_ns: elapsed_ns(t0, t1),
+      full_index_ns: elapsed_ns(t2, t3),
+      inc_patch_ns: elapsed_ns(t4, t5),
+      sem_query_ns: elapsed_ns(t6, t7),
+      hash_lookup_ns: elapsed_ns(t8, t9),
+      inc_reindexed_chunks: inc.reindexed_chunks,
+    }
+  }
+  report
+}
+
+/// Formats `BenchReport` as a compact TOON summary table.
+pub fn format_bench_toon(r: BenchReport) -> str {
+  let scan_us = r.prune_scan_ns / 1000
+  let full_us = r.full_index_ns / 1000
+  let inc_us = r.inc_patch_ns / 1000
+  let sem_us = r.sem_query_ns / 1000
+  let hash_us = r.hash_lookup_ns / 1000
+  "bench: files=${r.file_count} live_chunks=${r.chunk_count} inc_reindexed=${r.inc_reindexed_chunks}\nstage|us\nprune_scan|${scan_us}\nfull_index|${full_us}\ninc_1file_patch|${inc_us}\nsem_query_512d|${sem_us}\nhash_lookup_512|${hash_us}\n"
+}

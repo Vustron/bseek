@@ -1,0 +1,420 @@
+/// Per-file incremental patching across `chunks.bin`, `lexical.sqlite`, and `vectors.i8`.
+namespace bseek.store.incremental
+
+/// Sentinel `kind_id` marking a deleted or superseded chunk slot in `chunks.bin` and `chunks_fts`.
+pub fn tombstone_kind() -> u16 {
+  65535
+}
+
+/// Returns true if `rec` is a tombstoned (superseded or deleted) chunk slot.
+pub fn is_tombstone(rec: bseek.store.span.ChunkRecord) -> bool {
+  rec.kind_id == tombstone_kind()
+}
+
+/// Counts live vs tombstoned chunk slots inside a `SpanStore`.
+@derive(Copy, Eq, Show)
+pub struct ChunkStats {
+  pub live: u32,
+  pub tombstones: u32,
+}
+
+/// Returns `(live, tombstones)` counts over `spans.records`.
+pub fn chunk_stats(spans: bseek.store.span.SpanStore) -> ChunkStats {
+  let live: u32 = 0
+  let tombstones: u32 = 0
+  for rec in spans.records {
+    if is_tombstone(rec) {
+      tombstones = tombstones + 1
+    } else {
+      live = live + 1
+    }
+  }
+  ChunkStats { live: live, tombstones: tombstones }
+}
+
+/// Returns true when tombstones reach >= 25% of total chunks (with at least 32 dead slots).
+pub fn should_compact(live: u32, tombstones: u32) -> bool {
+  let total = live + tombstones
+  tombstones >= 32 && total > 0 && (tombstones * 4) >= total
+}
+
+/// Result summary emitted by `sync_workspace` for CLI output and MCP session cache invalidation.
+pub struct SyncReport {
+  pub mode: str,
+  pub added: u32,
+  pub modified: u32,
+  pub deleted: u32,
+  pub unchanged: u32,
+  pub total_nodes: u64,
+  pub total_bytes: u64,
+  pub pruned_files: u32,
+  pub live_chunks: u32,
+  pub tombstones: u32,
+  pub reindexed_chunks: u32,
+  pub dense_applied: u32,
+  pub dropped_chunk_ids: Vec<u32>,
+  pub embed_backend: str,
+}
+
+/// Open-addressing hash map from `path_hash: u64` to slot index `u64` for O(1) incremental diffing.
+pub struct HashSlotMap {
+  pub keys: Vec<u64>,
+  pub vals: Vec<u64>,
+  pub used: Vec<u8>,
+  pub mask: u64,
+}
+
+/// Creates a power-of-two `HashSlotMap` sized for `expected` entries.
+pub fn new_hash_slot_map(expected: u64) -> HashSlotMap {
+  let cap: u64 = 16
+  let target = (expected * 2) + 8
+  while cap < target {
+    cap = cap * 2
+  }
+  let keys: Vec<u64> = []
+  let vals: Vec<u64> = []
+  let used: Vec<u8> = []
+  let i: u64 = 0
+  while i < cap {
+    keys.push(0)
+    vals.push(0)
+    used.push(0)
+    i = i + 1
+  }
+  HashSlotMap {
+    keys: keys,
+    vals: vals,
+    used: used,
+    mask: cap - 1,
+  }
+}
+
+/// Inserts or updates `(key, val)` in `m`.
+pub fn slot_map_put(mut m: HashSlotMap, key: u64, val: u64) {
+  let idx = key & m.mask
+  while m.used[idx] == 1 && m.keys[idx] != key {
+    idx = (idx + 1) & m.mask
+  }
+  m.keys[idx] = key
+  m.vals[idx] = val
+  m.used[idx] = 1
+}
+
+/// Looks up `key` in `m` in O(1) expected time.
+pub fn slot_map_get(m: HashSlotMap, key: u64) -> Option<u64> {
+  let idx = key & m.mask
+  let probes: u64 = 0
+  while m.used[idx] == 1 && probes <= m.mask {
+    if m.keys[idx] == key {
+      return .Some(m.vals[idx])
+    }
+    idx = (idx + 1) & m.mask
+    probes = probes + 1
+  }
+  .None
+}
+
+/// Patches `spans`, `vectors`, and the currently provided `sql.Db` FTS5 table in place for ONLY dirty files.
+/// Unchanged chunks keep their exact `chunk_id` and vector slab slot with zero disk reads or re-embedding.
+pub fn patch_workspace_in_db(
+  root: str,
+  prev_manifest: bseek.store.manifest.WorkspaceManifest,
+  curr_manifest: bseek.store.manifest.WorkspaceManifest,
+  prev_arena: bseek.store.arena.FileArena,
+  curr_arena: bseek.store.arena.FileArena,
+  mut spans: bseek.store.span.SpanStore,
+  mut vectors: bseek.search.vector.VectorStore,
+  delta: bseek.store.manifest.ManifestDiff,
+  pruned_files: u32,
+  embed_backend: str,
+) -> SyncReport needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
+  bseek.search.lexical.init_schema()?
+
+  let prev_idx_map = new_hash_slot_map(prev_manifest.entries.len())
+  let pi: u64 = 0
+  while pi < prev_manifest.entries.len() {
+    slot_map_put(mut prev_idx_map, prev_manifest.entries[pi].path_hash, pi)
+    pi = pi + 1
+  }
+
+  let curr_idx_map = new_hash_slot_map(curr_manifest.entries.len())
+  let ci: u64 = 0
+  while ci < curr_manifest.entries.len() {
+    slot_map_put(mut curr_idx_map, curr_manifest.entries[ci].path_hash, ci)
+    ci = ci + 1
+  }
+
+  let curr_fid_map = new_hash_slot_map(curr_arena.nodes.len())
+  let ni: u64 = 0
+  while ni < curr_arena.nodes.len() {
+    let node = curr_arena.nodes[ni]
+    if !bseek.store.arena.is_dir_node(node) {
+      let rel = bseek.store.arena.relative_path(curr_arena, ni.to_u32())
+      let ph = bseek.store.manifest.hash_str_64(rel)
+      slot_map_put(mut curr_fid_map, ph, ni)
+    }
+    ni = ni + 1
+  }
+
+  // Step A: Keep unchanged chunks in-place (remapping file_id if arena shifted); tombstone dirty/deleted.
+  let dropped_ids: Vec<u32> = []
+  let old_cid: u64 = 0
+  while old_cid < spans.records.len() {
+    let rec = spans.records[old_cid]
+    if !is_tombstone(rec) {
+      let old_rel = bseek.store.arena.relative_path(prev_arena, rec.span.file_id)
+      let ph = bseek.store.manifest.hash_str_64(old_rel)
+      let keep_fid: Option<u32> = match slot_map_get(prev_idx_map, ph) {
+        .Some(p_slot) => {
+          match slot_map_get(curr_idx_map, ph) {
+            .Some(c_slot) => {
+              let p_fp = prev_manifest.entries[p_slot]
+              let c_fp = curr_manifest.entries[c_slot]
+              let same = p_fp.size_bytes == c_fp.size_bytes
+                && p_fp.mtime_unix == c_fp.mtime_unix
+                && p_fp.ext_id == c_fp.ext_id
+              if same {
+                match slot_map_get(curr_fid_map, ph) {
+                  .Some(new_fid) => .Some(new_fid.to_u32()),
+                  .None => .None,
+                }
+              } else {
+                .None
+              }
+            },
+            .None => .None,
+          }
+        },
+        .None => .None,
+      }
+
+      match keep_fid {
+        .Some(new_fid) => {
+          if new_fid != rec.span.file_id {
+            spans.records[old_cid] = bseek.store.span.ChunkRecord {
+              span: bseek.types.ChunkSpan {
+                file_id: new_fid,
+                start_byte: rec.span.start_byte,
+                end_byte: rec.span.end_byte,
+                start_line: rec.span.start_line,
+                line_count: rec.span.line_count,
+              },
+              sym_offset: rec.sym_offset,
+              sym_len: rec.sym_len,
+              kind_id: rec.kind_id,
+            }
+          }
+        },
+        .None => {
+          spans.records[old_cid] = bseek.store.span.ChunkRecord {
+            span: rec.span,
+            sym_offset: 0,
+            sym_len: 0,
+            kind_id: tombstone_kind(),
+          }
+          if old_cid < vectors.chunk_count.to_u64() {
+            bseek.search.vector.zero_vector_at(mut vectors, old_cid)
+          }
+          dropped_ids.push(old_cid.to_u32())
+        },
+      }
+    }
+    old_cid = old_cid + 1
+  }
+
+  // Step B: Read, chunk, embed, and FTS5-insert ONLY added or modified eligible text files.
+  let reindexed_chunks: u32 = 0
+  let fi: u64 = 0
+  while fi < curr_arena.nodes.len() {
+    let node = curr_arena.nodes[fi]
+    let is_dir = bseek.store.arena.is_dir_node(node)
+    let eligible = !is_dir
+      && bseek.extract.chunker.is_text_bucket(node.ext_id)
+      && node.size_bytes > 0
+      && node.size_bytes <= bseek.extract.chunker.max_indexable_bytes()
+
+    if eligible {
+      let file_id = fi.to_u32()
+      let rel = bseek.store.arena.relative_path(curr_arena, file_id)
+      let ph = bseek.store.manifest.hash_str_64(rel)
+      let is_unchanged = match slot_map_get(prev_idx_map, ph) {
+        .Some(p_slot) => {
+          let p_fp = prev_manifest.entries[p_slot]
+          p_fp.size_bytes == node.size_bytes
+            && p_fp.mtime_unix == node.mtime_unix
+            && p_fp.ext_id == node.ext_id
+        },
+        .None => false,
+      }
+
+      if !is_unchanged {
+        let full = bseek.scanner.walk.join_path(root, rel)
+        let name = bseek.store.arena.node_name(curr_arena, file_id)
+        let buf = std.bytes.Bytes.new()
+        let read_ok = try {
+          std.sys.Fs.read_into(full, mut buf)?
+          true
+        } catch {
+          std.sys.IoError { .. } => false,
+        }
+        if read_ok {
+          let text = std.text.from_utf8_lossy(buf.view_of())
+          let chunks = bseek.extract.chunker.chunk_text(file_id, name, text, 60)
+          for ch in chunks {
+            let chunk_id = bseek.store.span.push_chunk(mut spans, ch.span, ch.kind_id, ch.symbol)
+            let _ = sql.exec(
+              "INSERT INTO chunks_fts(rowid, symbol, body) VALUES(?, ?, ?)",
+              [sql.int((chunk_id + 1).to_i64()), sql.text(ch.symbol), sql.text(ch.body)],
+            )?
+            let vec_i8 = bseek.search.vector.embed_signed_i8(ch.symbol, ch.body)
+            bseek.search.vector.push_vector(mut vectors, vec_i8)
+            reindexed_chunks = reindexed_chunks + 1
+          }
+        }
+      }
+    }
+    fi = fi + 1
+  }
+
+  let dense_stats = bseek.search.embed.apply_dense_sidecar(root, curr_arena, spans, mut vectors)
+  let stats = chunk_stats(spans)
+  bseek.store.span.save_spans(root, spans)?
+  bseek.search.vector.save_vectors(root, vectors)?
+  bseek.store.manifest.save_manifest(root, curr_manifest)?
+
+  SyncReport {
+    mode: "incremental",
+    added: delta.added,
+    modified: delta.modified,
+    deleted: delta.deleted,
+    unchanged: delta.unchanged,
+    total_nodes: curr_arena.nodes.len(),
+    total_bytes: curr_arena.total_bytes,
+    pruned_files: pruned_files,
+    live_chunks: stats.live,
+    tombstones: stats.tombstones,
+    reindexed_chunks: reindexed_chunks,
+    dense_applied: dense_stats.applied,
+    dropped_chunk_ids: dropped_ids,
+    embed_backend: embed_backend.clone(),
+  }
+}
+
+/// Unified workspace synchronizer: skips clean repos, incrementally patches dirty files, and compacts bloat.
+pub fn sync_workspace(
+  root: str,
+  force_rebuild: bool,
+) -> SyncReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+  let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
+  let db_path = bseek.scanner.walk.join_path(idx_dir, "lexical.sqlite")
+  let cfg = bseek.search.embed.load_embed_config(root)
+  let backend = bseek.search.embed.active_backend_label(root, cfg)
+
+  let pruned = bseek.scanner.prune.scan_tree_pruned(root)?
+  let curr_manifest = bseek.store.manifest.from_arena(pruned.arena)
+  let rebuild_mode = "full"
+  let delta = bseek.store.manifest.ManifestDiff {
+    added: curr_manifest.entries.len().to_u32(),
+    modified: 0,
+    deleted: 0,
+    unchanged: 0,
+    is_dirty: true,
+  }
+
+  if !force_rebuild {
+    let has_db = std.sys.Fs.exists(db_path) ?? false
+    if has_db {
+      match bseek.store.manifest.load_manifest(root) {
+        .Some(prev_m) => {
+          match bseek.scanner.walk.load_arena(root) {
+            .Some(prev_a) => {
+              match bseek.store.span.load_spans(root) {
+                .Some(prev_s) => {
+                  match bseek.search.vector.load_vectors(root) {
+                    .Some(prev_v) => {
+                      if prev_v.chunk_count.to_u64() == prev_s.records.len() {
+                        delta = bseek.store.manifest.diff_manifests(prev_m, curr_manifest)
+                        let prev_stats = chunk_stats(prev_s)
+                        if !delta.is_dirty {
+                          return SyncReport {
+                            mode: "clean",
+                            added: 0,
+                            modified: 0,
+                            deleted: 0,
+                            unchanged: delta.unchanged,
+                            total_nodes: pruned.arena.nodes.len(),
+                            total_bytes: pruned.arena.total_bytes,
+                            pruned_files: pruned.pruned_files,
+                            live_chunks: prev_stats.live,
+                            tombstones: prev_stats.tombstones,
+                            reindexed_chunks: 0,
+                            dense_applied: 0,
+                            dropped_chunk_ids: [],
+                            embed_backend: backend,
+                          }
+                        }
+                        if !should_compact(prev_stats.live, prev_stats.tombstones) {
+                          bseek.scanner.prune.save_tier0_pruned(root, pruned)?
+                          let patch_spans = prev_s
+                          let patch_vecs = prev_v
+                          let report = provide { sql.sqlite.Open(db_path, .{}) } {
+                            patch_workspace_in_db(
+                              root,
+                              prev_m,
+                              curr_manifest,
+                              prev_a,
+                              pruned.arena,
+                              mut patch_spans,
+                              mut patch_vecs,
+                              delta,
+                              pruned.pruned_files,
+                              backend,
+                            )?
+                          }
+                          return report
+                        }
+                        rebuild_mode = "compact"
+                      }
+                    },
+                    .None => {},
+                  }
+                },
+                .None => {},
+              }
+            },
+            .None => {},
+          }
+        },
+        .None => {},
+      }
+    }
+  }
+
+  // Full rebuild (first scan, `-m rescan`, dimension upgrade, or automatic tombstone compaction).
+  bseek.scanner.prune.save_tier0_pruned(root, pruned)?
+  let spans = provide { sql.sqlite.Open(db_path, .{}) } {
+    bseek.search.lexical.index_workspace_lexical(root, pruned.arena)?
+  }
+  let vecs = bseek.search.vector.build_vector_store(root, pruned.arena, spans)
+  let dense_stats = bseek.search.embed.apply_dense_sidecar(root, pruned.arena, spans, mut vecs)
+  bseek.search.vector.save_vectors(root, vecs)?
+  bseek.store.manifest.save_manifest(root, curr_manifest)?
+
+  let total_chunks = spans.records.len().to_u32()
+  SyncReport {
+    mode: rebuild_mode,
+    added: delta.added,
+    modified: delta.modified,
+    deleted: delta.deleted,
+    unchanged: delta.unchanged,
+    total_nodes: pruned.arena.nodes.len(),
+    total_bytes: pruned.arena.total_bytes,
+    pruned_files: pruned.pruned_files,
+    live_chunks: total_chunks,
+    tombstones: 0,
+    reindexed_chunks: total_chunks,
+    dense_applied: dense_stats.applied,
+    dropped_chunk_ids: [],
+    embed_backend: backend,
+  }
+}

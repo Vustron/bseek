@@ -1,0 +1,91 @@
+/// Feature tests for per-file incremental patching (add, modify, prune/delete, and file_id remapping).
+namespace bseek.tests.feature.incremental_sync
+
+test "incremental patch adds, modifies, and prunes files while keeping unchanged chunk IDs stable" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "inc_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text("${root}/src/auth.blood", "namespace auth\n\npub fn verify_old(tok: str) -> bool {\n  tok.len() > 8\n}\n")?
+    std.sys.write_text("${root}/src/disk.blood", "namespace disk\n\npub fn rollup_sizes() -> u64 {\n  4096\n}\n")?
+    std.sys.write_text("${root}/src/legacy.blood", "namespace legacy\n\npub fn old_deprecated_helper() -> u32 {\n  7\n}\n")?
+
+    // 1. Initial full index
+    let p0 = bseek.scanner.prune.scan_tree_pruned(root)?
+    let m0 = bseek.store.manifest.from_arena(p0.arena)
+    let spans0 = bseek.search.lexical.index_workspace_lexical(root, p0.arena)?
+    let vecs0 = bseek.search.vector.build_vector_store(root, p0.arena, spans0)
+    bseek.scanner.prune.save_tier0_pruned(root, p0)?
+    bseek.search.vector.save_vectors(root, vecs0)?
+    bseek.store.manifest.save_manifest(root, m0)?
+
+    let disk_hits0 = bseek.search.lexical.query_lexical("rollup_sizes", p0.arena, p0.bitmaps, spans0, "blood", 5)?
+    assert disk_hits0.len() == 1
+    let disk_cid_before = disk_hits0[0].chunk_id
+
+    // 2. Modify auth.blood, add a_new.blood (shifts file_id indices!), and ignore legacy.blood (simulates delete)
+    std.sys.write_text("${root}/src/auth.blood", "namespace auth\n\npub fn verify_v2(tok: str) -> bool {\n  tok.len() > 24 && tok.starts_with(\"tok_\")\n}\n")?
+    std.sys.write_text("${root}/src/a_new.blood", "namespace anew\n\npub fn added_fresh_fn() -> u32 {\n  123\n}\n")?
+    std.sys.write_text("${root}/.gitignore", "src/legacy.blood\n")?
+
+    let p1 = bseek.scanner.prune.scan_tree_pruned(root)?
+    assert p1.pruned_files == 1
+    let m1 = bseek.store.manifest.from_arena(p1.arena)
+    let delta = bseek.store.manifest.diff_manifests(m0, m1)
+    // src/a_new.blood and the newly written .gitignore are both added in p1.
+    assert delta.added == 2
+    assert delta.modified == 1
+    assert delta.deleted == 1
+    assert delta.unchanged == 1
+
+    let report = bseek.store.incremental.patch_workspace_in_db(
+      root,
+      m0,
+      m1,
+      p0.arena,
+      p1.arena,
+      mut spans0,
+      mut vecs0,
+      delta,
+      p1.pruned_files,
+      "int8+concepts",
+    )?
+    assert report.mode == "incremental"
+    assert report.tombstones >= 2
+    assert report.dropped_chunk_ids.len() == report.tombstones.to_u64()
+    assert report.reindexed_chunks >= 2
+
+    let spans1 = match bseek.store.span.load_spans(root) {
+      .Some(s) => s,
+      .None => {
+        assert false
+        bseek.store.span.new_span_store()
+      },
+    }
+    let vecs1 = match bseek.search.vector.load_vectors(root) {
+      .Some(v) => v,
+      .None => {
+        assert false
+        bseek.search.vector.new_vector_store()
+      },
+    }
+
+    // Unchanged chunk keeps its EXACT chunk_id across file_id shifts
+    let disk_hits1 = bseek.search.lexical.query_lexical("rollup_sizes", p1.arena, p1.bitmaps, spans1, "blood", 5)?
+    assert disk_hits1.len() == 1
+    assert disk_hits1[0].chunk_id == disk_cid_before
+    assert disk_hits1[0].rel_path == "src/disk.blood"
+
+    // Old modified symbol & pruned legacy file are tombstoned and invisible to search & span fetch
+    let old_hits = bseek.search.lexical.query_lexical("verify_old", p1.arena, p1.bitmaps, spans1, "blood", 5)?
+    assert old_hits.len() == 0
+    let legacy_hits = bseek.search.lexical.query_lexical("old_deprecated_helper", p1.arena, p1.bitmaps, spans1, "blood", 5)?
+    assert legacy_hits.len() == 0
+
+    // New and updated symbols are immediately searchable via both BM25 and Int8 semantic vectors
+    let new_hits = bseek.search.lexical.query_lexical("added_fresh_fn", p1.arena, p1.bitmaps, spans1, "blood", 5)?
+    assert new_hits.len() == 1
+    let v2_hits = bseek.search.vector.query_hybrid("verify_v2", "hybrid", p1.arena, p1.bitmaps, spans1, .Some(vecs1), "blood", 5)?
+    assert v2_hits.len() >= 1
+    assert v2_hits[0].symbol == "verify_v2"
+  }
+}

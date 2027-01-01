@@ -44,7 +44,7 @@ test "mcp stdio server handles handshake, tools/list, tree, symbol, and session 
     std.sys.write_text("repo/src/jwt.blood", src)?
 
     let scanned = bseek.scanner.walk.scan_tree("repo")?
-    bseek.scanner.walk.save_tier0("repo", scanned)?
+    bseek.scanner.walk.save_tier0("repo", scanned.arena, scanned.bitmaps)?
     let fid: u32 = 0
     let i: u64 = 0
     while i < scanned.arena.nodes.len() {

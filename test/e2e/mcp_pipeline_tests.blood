@@ -1,0 +1,94 @@
+/// End-to-end MCP stdio lifecycle, `.gitignore` pruning, progressive disclosure, and concept query tests.
+namespace bseek.tests.e2e.mcp_pipeline
+
+test "e2e stdio mcp pipeline prunes gitignored binaries, dedups spans, and lists tools on unknown call" {
+  provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    let root = "e2e_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text("${root}/.gitignore", "bseek.exe\n*.patch\n")?
+    std.sys.write_text("${root}/bseek.exe", "large-ignored-executable-placeholder")?
+    std.sys.write_text("${root}/old.patch", "diff --git a/x b/x\n")?
+    let src = "/// Authentication handler.\nnamespace auth\n\npub fn verify_token(x: str) -> bool {\n  x.len() > 4\n}\n"
+    std.sys.write_text("${root}/src/auth.blood", src)?
+
+    let pruned = bseek.scanner.prune.scan_tree_pruned(root)?
+    assert pruned.pruned_files == 2
+    bseek.scanner.prune.save_tier0_pruned(root, pruned)?
+
+    let fid: u32 = 0
+    let i: u64 = 0
+    while i < pruned.arena.nodes.len() {
+      if bseek.store.arena.node_name(pruned.arena, i.to_u32()) == "auth.blood" {
+        fid = i.to_u32()
+      }
+      i = i + 1
+    }
+    let chunks = bseek.extract.chunker.chunk_text(fid, "auth.blood", src, 60)
+    let span_store = bseek.store.span.new_span_store()
+    for ch in chunks {
+      let _ = bseek.store.span.push_chunk(mut span_store, ch.span, ch.kind_id, ch.symbol)
+    }
+    bseek.store.span.save_spans(root, span_store)?
+
+    let reqs = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
+    reqs.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_tree\",\"arguments\":{\"depth\":2,\"rescan\":true}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_symbol\",\"arguments\":{\"symbol\":\"verify\"}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c1\"]}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c1\"]}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c1\"],\"force\":true}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"nonexistent_tool\",\"arguments\":{}}}\n")
+
+    std.sys.Stdio.Capture.feed_text(reqs)
+    bseek.mcp.server.serve_stdio(root)?
+    let out = std.sys.Stdio.Capture.stdout_text()?
+
+    assert bseek.mcp.server.contains_ascii_ci(out, "protocolVersion")
+    assert bseek.mcp.server.contains_ascii_ci(out, "auth.blood")
+    assert !bseek.mcp.server.contains_ascii_ci(out, "bseek.exe")
+    assert !bseek.mcp.server.contains_ascii_ci(out, "old.patch")
+    assert bseek.mcp.server.contains_ascii_ci(out, "UNCHANGED_IN_CONTEXT")
+    assert bseek.mcp.server.contains_ascii_ci(out, "available: bseek_tree")
+  }
+}
+
+test "e2e hybrid query finds verify_token from login and preserves unchanged dedup across incremental sync" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "e2e_hyb"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text("${root}/src/auth.blood", "namespace auth\n\npub fn verify_token(tok: str) -> bool {\n  tok.len() > 8\n}\n")?
+
+    let pruned = bseek.scanner.prune.scan_tree_pruned(root)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, pruned.arena)?
+    let vecs: Option<bseek.search.vector.VectorStore> = .Some(
+      bseek.search.vector.build_vector_store(root, pruned.arena, spans),
+    )
+    let session = bseek.mcp.server.new_session(root)
+
+    let first = bseek.mcp.server.exec_bseek_query_in_db(
+      session,
+      root,
+      pruned.arena,
+      pruned.bitmaps,
+      spans,
+      vecs,
+      "{\"query\":\"login\",\"mode\":\"hybrid\",\"ext\":\"blood\"}",
+    )?
+    assert !first.is_error
+    assert bseek.mcp.server.contains_ascii_ci(first.text, "auth.blood")
+
+    bseek.mcp.server.mark_chunk_seen(mut session, 1)
+    let second = bseek.mcp.server.exec_bseek_query_in_db(
+      session,
+      root,
+      pruned.arena,
+      pruned.bitmaps,
+      spans,
+      vecs,
+      "{\"query\":\"verify_token\",\"mode\":\"hybrid\",\"ext\":\"blood\"}",
+    )?
+    assert !second.is_error
+    assert bseek.mcp.server.contains_ascii_ci(second.text, "[UNCHANGED]")
+  }
+}

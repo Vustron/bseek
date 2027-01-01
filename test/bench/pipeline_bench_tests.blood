@@ -1,0 +1,20 @@
+/// Benchmark tests measuring scan/prune, full build, 1-file incremental patch, vector query, and hash lookup latency.
+namespace bseek.tests.bench.pipeline
+
+test "benchmark suite completes within latency budgets and patches strictly fewer chunks than full rebuild" {
+  provide { std.sys.Clock.Live, std.sys.Random.Live } {
+    let report = bseek.bench.suite.run_all_benchmarks(24)?
+    assert report.file_count == 24
+    assert report.chunk_count >= 24
+    assert report.inc_reindexed_chunks < report.chunk_count
+    assert report.prune_scan_ns < 5000000000
+    assert report.full_index_ns < 10000000000
+    assert report.inc_patch_ns < 5000000000
+    assert report.sem_query_ns < 5000000000
+    assert report.hash_lookup_ns < 5000000000
+
+    let summary = bseek.bench.suite.format_bench_toon(report)
+    assert bseek.mcp.server.contains_ascii_ci(summary, "inc_1file_patch|")
+    assert bseek.mcp.server.contains_ascii_ci(summary, "sem_query_512d|")
+  }
+}

@@ -170,8 +170,15 @@ pub fn query_lexical(
     []
   }
 
-  // Over-fetch candidates when a file-type bitmap filter is active.
-  let fetch_limit: i64 = if use_mask { (limit * 6).to_i64() } else { limit.to_i64() }
+  // Over-fetch past both extension-filtered rows and any tombstoned slots awaiting compaction.
+  let tombstones: u32 = 0
+  for rec in spans.records {
+    if bseek.store.incremental.is_tombstone(rec) {
+      tombstones = tombstones + 1
+    }
+  }
+  let base_fetch = if use_mask { limit * 6 } else { limit * 2 }
+  let fetch_limit: i64 = (base_fetch + tombstones).to_i64()
 
   let rows: Vec<Bm25Row> = sql.query_as(
     "SELECT rowid AS chunk_id, bm25(chunks_fts) AS rank_score FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank_score LIMIT ?",
@@ -191,6 +198,9 @@ pub fn query_lexical(
       continue
     }
     let rec = spans.records[cid.to_u64()]
+    if bseek.store.incremental.is_tombstone(rec) {
+      continue
+    }
     if use_mask {
       let matched = if single_bucket {
         bseek.store.bitmap.has_bit(bitmaps, filter_buckets[0], rec.span.file_id)

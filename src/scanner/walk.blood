@@ -5,6 +5,14 @@ namespace bseek.scanner.walk
 pub struct ScanResult {
   pub arena: bseek.store.arena.FileArena,
   pub bitmaps: bseek.store.bitmap.ExtBitmaps,
+  pub pruned_files: u32,
+  pub pruned_bytes: u64,
+}
+
+@derive(Copy, Eq, Show)
+struct WalkStats {
+  pruned_files: u32,
+  pruned_bytes: u64,
 }
 
 /// Returns true for cache/build directories skipped during default scans.
@@ -41,25 +49,32 @@ pub fn join_path(dir: str, child: str) -> str {
   "${dir}/${child}"
 }
 
-/// Recursively scans `root` into a flat `FileArena` + `ExtBitmaps` and rolls up directory sizes.
+/// Recursively scans `root` into a flat `FileArena` + `ExtBitmaps`, pruning `.gitignore` entries during traversal.
 pub fn scan_tree(root: str) -> ScanResult needs { std.sys.Fs } fails { std.sys.IoError } {
   let arena = bseek.store.arena.new_arena(root)
   let bitmaps = bseek.store.bitmap.new_bitmaps(0)
+  let rules = bseek.store.manifest.load_gitignore_rules(root)
+  let stats = WalkStats { pruned_files: 0, pruned_bytes: 0 }
 
-  walk_dir_recursive(root, bseek.types.root_parent(), mut arena, mut bitmaps)?
+  walk_dir_recursive(root, "", bseek.types.root_parent(), rules, mut arena, mut bitmaps, mut stats)?
   bseek.store.arena.rollup_dir_sizes(mut arena)
 
   ScanResult {
     arena: arena,
     bitmaps: bitmaps,
+    pruned_files: stats.pruned_files,
+    pruned_bytes: stats.pruned_bytes,
   }
 }
 
 fn walk_dir_recursive(
   dir_path: str,
+  rel_prefix: str,
   parent_idx: u32,
+  rules: Vec<str>,
   mut arena: bseek.store.arena.FileArena,
   mut bitmaps: bseek.store.bitmap.ExtBitmaps,
+  mut stats: WalkStats,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
   // Verify exact method & DirEntry field names via `blood map --sig 'std.sys.Fs'` on 0.0.30.
   let entries = std.sys.Fs.list(dir_path)?
@@ -70,10 +85,14 @@ fn walk_dir_recursive(
       continue
     }
 
+    let rel_path = join_path(rel_prefix, name)
     let full_path = join_path(dir_path, name)
     let st = std.sys.Fs.stat(full_path) ?? { continue }
 
     if st.kind is .Dir {
+      if bseek.scanner.prune.is_path_ignored("${rel_path}/", rules) {
+        continue
+      }
       let dir_id = bseek.store.arena.push_node(
         mut arena,
         parent_idx,
@@ -83,8 +102,13 @@ fn walk_dir_recursive(
         0,
         st.modified.ns / 1000000000,
       )
-      walk_dir_recursive(full_path, dir_id, mut arena, mut bitmaps)?
+      walk_dir_recursive(full_path, rel_path, dir_id, rules, mut arena, mut bitmaps, mut stats)?
     } else {
+      if bseek.scanner.prune.is_path_ignored(rel_path, rules) {
+        stats.pruned_files = stats.pruned_files + 1
+        stats.pruned_bytes = stats.pruned_bytes + st.len
+        continue
+      }
       let ext_id = classify_ext(name)
       let file_id = bseek.store.arena.push_node(
         mut arena,
@@ -101,15 +125,19 @@ fn walk_dir_recursive(
 }
 
 /// Persists `.bseek/meta.bin` and `.bseek/bitmaps.bin` inside `root/.bseek`.
-pub fn save_tier0(root: str, scan: ScanResult) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn save_tier0(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
   let idx_dir = join_path(root, ".bseek")
   std.sys.Fs.make_dir_all(idx_dir)?
 
-  let meta_bytes = bseek.store.arena.encode_arena(scan.arena)
-  let bmp_bytes = bseek.store.bitmap.encode_bitmaps(scan.bitmaps)
+  let meta_bytes = bseek.store.arena.encode_arena(arena)
+  let bmp_bytes = bseek.store.bitmap.encode_bitmaps(bitmaps)
 
-  std.sys.Fs.write(join_path(idx_dir, "meta.bin"), meta_bytes.view_of().to_vec())?
-  std.sys.Fs.write(join_path(idx_dir, "bitmaps.bin"), bmp_bytes.view_of().to_vec())?
+  std.sys.Fs.write(join_path(idx_dir, "meta.bin"), meta_bytes.into_vec())?
+  std.sys.Fs.write(join_path(idx_dir, "bitmaps.bin"), bmp_bytes.into_vec())?
 }
 
 /// Loads a previously persisted `FileArena` from `root/.bseek/meta.bin` if present.

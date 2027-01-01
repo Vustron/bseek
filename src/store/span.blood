@@ -195,6 +195,10 @@ pub fn fetch_spans_toon(
       continue
     }
     let rec = store.records[cid.to_u64()]
+    if bseek.store.incremental.is_tombstone(rec) {
+      out.push("# c${cid}: deleted/stale\n")
+      continue
+    }
     let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
     let full = bseek.scanner.walk.join_path(root, rel)
     let sym = chunk_symbol(store, cid)

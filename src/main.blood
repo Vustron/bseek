@@ -48,56 +48,27 @@ pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.
   match args.mode {
     "scan" | "rescan" => {
       let force_rebuild = args.mode == "rescan"
-      let scanned = bseek.scanner.walk.scan_tree(args.path)?
-      let curr_manifest = bseek.store.manifest.from_arena(scanned.arena)
-      let prev_manifest = bseek.store.manifest.load_manifest(args.path)
-      let has_vecs = match bseek.search.vector.load_vectors(args.path) {
-        .Some(_) => true,
-        .None => false,
-      }
-      let has_db = std.sys.Fs.exists(db_path) ?? false
-
-      let delta = match prev_manifest {
-        .Some(prev) => bseek.store.manifest.diff_manifests(prev, curr_manifest),
-        .None => bseek.store.manifest.ManifestDiff {
-          added: curr_manifest.entries.len().to_u32(),
-          modified: 0,
-          deleted: 0,
-          unchanged: 0,
-          is_dirty: true,
-        },
-      }
-
-      if !force_rebuild && !delta.is_dirty && has_vecs && has_db {
-        let total_fmt = bseek.store.arena.format_bytes(scanned.arena.total_bytes)
+      let report = bseek.store.incremental.sync_workspace(args.path, force_rebuild)?
+      let total_fmt = bseek.store.arena.format_bytes(report.total_bytes)
+      let vec_kb = bseek.store.arena.format_bytes(
+        (report.live_chunks + report.tombstones).to_u64() * bseek.search.vector.vector_dims()
+      )
+      if report.mode == "clean" {
         std.sys.Stdio.write_out(
-          "up to date ${args.path}: ${scanned.arena.nodes.len()} nodes (${total_fmt}), 0 dirty files (use -m rescan to force)\n"
+          "up to date ${args.path}: ${report.total_nodes} nodes (${total_fmt}, pruned=${report.pruned_files}), ${report.live_chunks} live/${report.tombstones} tombstones [${report.embed_backend}]\n"
         )?
-        return
+      } else {
+        std.sys.Stdio.write_out(
+          "${report.mode} ${args.path}: ${report.total_nodes} nodes (${total_fmt}, pruned=${report.pruned_files}), ${report.live_chunks} live/${report.tombstones} tombstones, reindexed=${report.reindexed_chunks}, dense=${report.dense_applied}, ${vec_kb} [${report.embed_backend}] (+${report.added} ~${report.modified} -${report.deleted})\n"
+        )?
       }
-
-      let total_fmt = bseek.store.arena.format_bytes(scanned.arena.total_bytes)
-      let nodes_len = scanned.arena.nodes.len()
-      bseek.scanner.walk.save_tier0(args.path, scanned)?
-
-      let spans = provide { sql.sqlite.Open(db_path, .{}) } {
-        bseek.search.lexical.index_workspace_lexical(args.path, scanned.arena)?
-      }
-      let vecs = bseek.search.vector.build_vector_store(args.path, scanned.arena, spans)
-      bseek.search.vector.save_vectors(args.path, vecs)?
-      bseek.store.manifest.save_manifest(args.path, curr_manifest)?
-
-      let vec_kb = bseek.store.arena.format_bytes(vecs.chunk_count.to_u64() * bseek.search.vector.vector_dims())
-      std.sys.Stdio.write_out(
-        "indexed ${args.path}: ${nodes_len} nodes (${total_fmt}), ${spans.records.len()} spans, ${vec_kb} int8 vectors (+${delta.added} ~${delta.modified} -${delta.deleted}) -> .bseek/\n"
-      )?
     },
     "tree" => {
       let arena = match bseek.scanner.walk.load_arena(args.path) {
         .Some(cached) => cached,
         .None => {
-          let scanned = bseek.scanner.walk.scan_tree(args.path)?
-          scanned.arena
+          let pruned = bseek.scanner.prune.scan_tree_pruned(args.path)?
+          pruned.arena
         },
       }
       let view = bseek.store.arena.format_tree_toon(arena, args.depth, args.top.to_u64(), args.max_tokens)
@@ -168,11 +139,36 @@ pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.
       let body = bseek.store.span.fetch_spans_toon(args.path, arena, spans, ids, args.max_tokens)
       std.sys.Stdio.write_out(body)?
     },
+    "embed" => {
+      let cfg = bseek.search.embed.load_embed_config(args.path)
+      let cfg_path = bseek.scanner.walk.join_path(
+        bseek.scanner.walk.join_path(args.path, ".bseek"),
+        "embed.json",
+      )
+      let has_cfg = std.sys.Fs.exists(cfg_path) ?? false
+      if !has_cfg {
+        bseek.search.embed.save_embed_config(args.path, cfg)?
+      }
+      let backend = bseek.search.embed.active_backend_label(args.path, cfg)
+      let sample_text = join_terms(args.terms)
+      let req = bseek.search.embed.build_embedding_request_json(
+        cfg,
+        if sample_text.len() > 0 { sample_text } else { "verify_token" },
+      )
+      std.sys.Stdio.write_out(
+        "embed: backend=${backend} endpoint=${cfg.endpoint} model=${cfg.model} dims=${cfg.target_dims}\nsidecar: ${args.path}/.bseek/dense.jsonl\nrequest: ${req}\n"
+      )?
+    },
+    "bench" => {
+      let report = bseek.bench.suite.run_all_benchmarks(40)?
+      let toon = bseek.bench.suite.format_bench_toon(report)
+      std.sys.Stdio.write_out(toon)?
+    },
     "mcp" => {
       bseek.mcp.server.serve_stdio(args.path)?
     },
     _ => {
-      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | rescan | tree | q | span | mcp)\n")?
+      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | rescan | tree | q | span | embed | bench | mcp)\n")?
     },
   }
 }

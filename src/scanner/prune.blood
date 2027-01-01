@@ -1,0 +1,84 @@
+/// Tier-0 `.gitignore` rule matcher and thin pruned-scan wrapper delegating to `walk.blood`.
+namespace bseek.scanner.prune
+
+/// Tier-0 scan snapshot produced with `.gitignore` pruning applied during traversal.
+pub struct PrunedScan {
+  pub arena: bseek.store.arena.FileArena,
+  pub bitmaps: bseek.store.bitmap.ExtBitmaps,
+  pub pruned_files: u32,
+  pub pruned_bytes: u64,
+}
+
+fn normalize_rule(rule: str) -> str {
+  if rule.starts_with("./") && rule.len() > 2 {
+    return rule[2..rule.len()].clone()
+  }
+  if rule.starts_with("/") && rule.len() > 1 {
+    return rule[1..rule.len()].clone()
+  }
+  rule.clone()
+}
+
+/// Returns true if `rel_path` matches a `.gitignore` rule at root, basename, or any nested dir segment.
+pub fn is_path_ignored(rel_path: str, rules: Vec<str>) -> bool {
+  if rules.len() == 0 {
+    return false
+  }
+  let norm_rules: Vec<str> = []
+  for r in rules {
+    let nr = normalize_rule(r)
+    if nr.len() > 0 {
+      norm_rules.push(nr)
+    }
+  }
+  if bseek.store.manifest.is_ignored(rel_path, norm_rules) {
+    return true
+  }
+  let len = rel_path.len()
+  let seg_start: u64 = 0
+  let i: u64 = 0
+  while i <= len {
+    let at_end = i == len
+    if at_end || rel_path.byte(i) == 47 {
+      if i > seg_start {
+        let seg = rel_path[seg_start..i].clone()
+        let dir_rule = "${seg}/"
+        let is_dir_seg = !at_end
+        for rule in norm_rules {
+          if rule.ends_with("/") && rule.len() > 1 {
+            let bare = rule[0..(rule.len() - 1)].clone()
+            if is_dir_seg && (seg == bare || rel_path.starts_with(rule) || dir_rule == rule) {
+              return true
+            }
+          } else if rule.starts_with("**/") && rule.len() > 3 {
+            let tail = rule[3..rule.len()].clone()
+            if rel_path.ends_with(tail) || seg == tail {
+              return true
+            }
+          } else if is_dir_seg && (seg == rule || rel_path == "${rule}/") {
+            return true
+          }
+        }
+      }
+      seg_start = i + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+/// Scans `root` with `.gitignore` pruning enforced during the initial Tier-0 directory walk.
+pub fn scan_tree_pruned(root: str) -> PrunedScan needs { std.sys.Fs } fails { std.sys.IoError } {
+  let scanned = bseek.scanner.walk.scan_tree(root)?
+  PrunedScan {
+    arena: scanned.arena,
+    bitmaps: scanned.bitmaps,
+    pruned_files: scanned.pruned_files,
+    pruned_bytes: scanned.pruned_bytes,
+  }
+}
+
+/// Persists pruned Tier-0 `meta.bin` and `bitmaps.bin` by delegating to `walk.save_tier0`.
+pub fn save_tier0_pruned(root: str, scan: PrunedScan) needs { std.sys.Fs } fails { std.sys.IoError } {
+  bseek.scanner.walk.save_tier0(root, scan.arena, scan.bitmaps)?
+}
