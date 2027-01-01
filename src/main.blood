@@ -3,7 +3,7 @@ namespace bseek
 /// CLI entrypoint for bseek: scan, tree, hybrid query, span fetch, in-binary HTTP embed, and MCP server.
 @derive(cli.Command)
 pub struct CliArgs {
-  @cli.Command(short: "m", help: "Mode: scan | rescan | tree | q | grep | span | ws-init | embed | embed-run | embed-apply | bench | mcp", default: "tree")
+  @cli.Command(short: "m", help: "Mode: scan | rescan | tree | q | grep | rgrep | span | ws-init | embed | embed-run | embed-apply | bench | mcp", default: "tree")
   mode: str,
 
   @cli.Command(short: "p", help: "Target workspace or drive path", default: ".")
@@ -15,7 +15,7 @@ pub struct CliArgs {
   @cli.Command(short: "e", help: "Comma-separated ext/type filter (e.g. blood,md,rs)", default: "")
   ext: str,
 
-  @cli.Command(short: "k", help: "Search engine mode: hybrid | lex | sem", default: "hybrid")
+  @cli.Command(short: "k", help: "Query mode (hybrid|lex|sem) or grep flags (regex,case,word,fresh)", default: "hybrid")
   kind: str,
 
   @cli.Command(short: "d", help: "Max directory depth for tree view", default: "3")
@@ -169,6 +169,7 @@ fn run_query_cmd(
         limit: args.top,
         max_tokens: args.max_tokens,
         force_rescan: false,
+        force_rebuild: false,
       }
       let fed = bseek.mcp.server.exec_federated_query(args.path, ws_cfg, spec)?
       std.sys.Stdio.write_out(fed.text)?
@@ -298,9 +299,126 @@ pub fn run_http_mode(
   run_query_cmd(args, dense_qvec)?
 }
 
+fn cli_kind_has_flag(kind: str, flag: str) -> bool {
+  let low_k = bseek.scanner.walk.lower_ascii_str(kind.trim())
+  let low_f = bseek.scanner.walk.lower_ascii_str(flag)
+  let len = low_k.len()
+  let start: u64 = 0
+  let i: u64 = 0
+  while i <= len {
+    if i == len || low_k.byte(i) == 44 || low_k.byte(i) == 43 {
+      if low_k[start..i].trim() == low_f {
+        return true
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn run_cli_grep_single(
+  root: str,
+  req: bseek.search.refs.GrepRequest,
+  fresh: bool,
+) -> bseek.search.refs.GrepResult needs { std.sys.Fs } fails { std.sys.IoError } {
+  let arena: bseek.store.arena.FileArena = if fresh {
+    let pruned = bseek.scanner.prune.scan_tree_pruned(root)?
+    pruned.arena
+  } else {
+    match bseek.scanner.walk.load_arena(root) {
+      .Some(cached) => cached,
+      .None => {
+        let pruned = bseek.scanner.prune.scan_tree_pruned(root)?
+        pruned.arena
+      },
+    }
+  }
+  let bitmaps = if fresh {
+    bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32())
+  } else {
+    match bseek.scanner.walk.load_bitmaps(root) {
+      .Some(b) => b,
+      .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
+    }
+  }
+  let spans_opt: Option<bseek.store.span.SpanStore> = if fresh { .None } else { bseek.store.span.load_spans(root) }
+  bseek.search.refs.grep_workspace_checked(root, arena, bitmaps, spans_opt, req)
+}
+
+fn run_cli_grep(
+  args: CliArgs,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+  let pattern = join_terms(args.terms)
+  if pattern.len() == 0 {
+    std.sys.Stdio.write_out("usage: bseek -m grep|rgrep [-p path] [-r repo] [-e ext] [-k regex,case,word,fresh] [-n limit|0] [-t tokens|0] <pattern>\n")?
+    return 2
+  }
+  let is_regex = args.mode == "rgrep" || cli_kind_has_flag(args.kind, "regex")
+  let case_sensitive = cli_kind_has_flag(args.kind, "case")
+  let word_only = cli_kind_has_flag(args.kind, "word")
+  let fresh = cli_kind_has_flag(args.kind, "fresh")
+  let req = bseek.search.refs.GrepRequest {
+    pattern: pattern,
+    ext_filter: args.ext.clone(),
+    case_sensitive: case_sensitive,
+    word_only: word_only,
+    is_regex: is_regex,
+    limit: args.top,
+    max_tokens: args.max_tokens,
+  }
+
+  match bseek.store.workspace.load_workspace_config(args.path) {
+    .Some(ws_cfg) => {
+      let repos = bseek.store.workspace.filter_workspace_repos(ws_cfg, args.repo)
+      let out = "workspace: ${args.path}\ncols: id|rel_path:line|symbol|text\n"
+      let total_matches: u32 = 0
+      for repo in repos {
+        let sub = run_cli_grep_single(repo.path, req, fresh)?
+        if sub.is_error {
+          std.sys.Stdio.write_out("${sub.text}\n")?
+          return 2
+        }
+        total_matches = total_matches + sub.match_count
+        let scoped = bseek.store.workspace.scope_toon_rows(repo.name, sub.text, true)
+        if scoped.len() > 0 {
+          out.push(scoped)
+        }
+      }
+      if total_matches == 0 {
+        out.push("# no lines matching '${req.pattern}' across workspace\n")
+      }
+      std.sys.Stdio.write_out(out)?
+      return if total_matches > 0 { 0 } else { 1 }
+    },
+    .None => {},
+  }
+
+  let res = run_cli_grep_single(args.path, req, fresh)?
+  if res.is_error {
+    std.sys.Stdio.write_out("${res.text}\n")?
+    return 2
+  }
+  std.sys.Stdio.write_out(res.text)?
+  if res.match_count > 0 { 0 } else { 1 }
+}
+
 pub fn run(
   args: CliArgs,
 ) needs {
+  std.sys.Env,
+  std.sys.Stdio,
+  std.sys.Fs,
+  std.sys.Clock,
+  std.sys.Random,
+} fails { std.sys.IoError, sql.Error } {
+  let _ = run_cli_exit_code(args)?
+}
+
+/// Runs a CLI command and returns a POSIX-style exit code (0 = ok/matches, 1 = grep 0 matches, 2 = invalid regex).
+pub fn run_cli_exit_code(
+  args: CliArgs,
+) -> u8 needs {
   std.sys.Env,
   std.sys.Stdio,
   std.sys.Fs,
@@ -318,7 +436,7 @@ pub fn run(
       }
       if repos.len() == 0 {
         std.sys.Stdio.write_out("usage: bseek -m ws-init -p <workspace_dir> alias1=<path1> alias2=<path2>\n")?
-        return
+        return 0
       }
       let cfg = bseek.store.workspace.WorkspaceConfig { repos: repos }
       bseek.store.workspace.save_workspace_config(args.path, cfg)?
@@ -336,7 +454,7 @@ pub fn run(
               "[${repo.name}] ${report.mode} ${repo.path}: ${report.total_nodes} nodes (${total_fmt}), ${report.live_chunks} live/${report.tombstones} tombstones (+${report.added} ~${report.modified} -${report.deleted})\n"
             )?
           }
-          return
+          return 0
         },
         .None => {},
       }
@@ -370,45 +488,13 @@ pub fn run(
       let no_vec: Option<Vec<i64>> = .None
       run_query_cmd(args, no_vec)?
     },
-    "grep" => {
-      let pattern = join_terms(args.terms)
-      if pattern.len() == 0 {
-        std.sys.Stdio.write_out("usage: bseek -m grep [-p path] [-e ext] [-n limit] <pattern>\n")?
-        return
-      }
-      let arena = match bseek.scanner.walk.load_arena(args.path) {
-        .Some(cached) => cached,
-        .None => {
-          let pruned = bseek.scanner.prune.scan_tree_pruned(args.path)?
-          pruned.arena
-        },
-      }
-      let bitmaps = match bseek.scanner.walk.load_bitmaps(args.path) {
-        .Some(b) => b,
-        .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
-      }
-      let spans_opt = bseek.store.span.load_spans(args.path)
-      let opts = bseek.search.refs.GrepOptions {
-        case_sensitive: false,
-        word_only: false,
-      }
-      let toon = bseek.search.refs.grep_workspace_toon(
-        args.path,
-        arena,
-        bitmaps,
-        spans_opt,
-        pattern,
-        args.ext,
-        opts,
-        args.top,
-        args.max_tokens,
-      )
-      std.sys.Stdio.write_out(toon)?
+    "grep" | "rgrep" => {
+      return run_cli_grep(args)?
     },
     "span" => {
       if args.terms.len() == 0 {
         std.sys.Stdio.write_out("usage: bseek -m span [-p path] c0 [repo:c4 ...]\n")?
-        return
+        return 0
       }
       match bseek.store.workspace.load_workspace_config(args.path) {
         .Some(_) => {
@@ -429,7 +515,7 @@ pub fn run(
             "{\"path\":${jp},\"handles\":${h_arr},\"max_tokens\":${args.max_tokens},\"force\":true}",
           )
           std.sys.Stdio.write_out(res.text)?
-          return
+          return 0
         },
         .None => {},
       }
@@ -437,14 +523,14 @@ pub fn run(
         .Some(a) => a,
         .None => {
           std.sys.Stdio.write_out("no .bseek/meta.bin found — run `bseek -m scan -p ${args.path}` first\n")?
-          return
+          return 0
         },
       }
       let spans = match bseek.store.span.load_spans(args.path) {
         .Some(s) => s,
         .None => {
           std.sys.Stdio.write_out("no .bseek/chunks.bin found — run `bseek -m scan -p ${args.path}` first\n")?
-          return
+          return 0
         },
       }
 
@@ -499,9 +585,10 @@ pub fn run(
       bseek.mcp.server.serve_stdio(args.path)?
     },
     _ => {
-      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | rescan | tree | q | grep | span | ws-init | embed | embed-run | embed-apply | bench | mcp)\n")?
+      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | rescan | tree | q | grep | rgrep | span | ws-init | embed | embed-run | embed-apply | bench | mcp)\n")?
     },
   }
+  0
 }
 
 pub fn main() -> u8 needs {
@@ -543,6 +630,8 @@ pub fn main() -> u8 needs {
             run_http_mode(parsed)?
           }
         }
+      } else if parsed.mode == "grep" || parsed.mode == "rgrep" {
+        return run_cli_exit_code(parsed)?
       } else {
         run(parsed)?
       }

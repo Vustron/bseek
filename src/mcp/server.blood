@@ -25,6 +25,8 @@ pub struct McpSession {
   pub cached_bitmaps: Option<bseek.store.bitmap.ExtBitmaps>,
   pub cached_spans: Option<bseek.store.span.SpanStore>,
   pub cached_rabitq: Option<bseek.search.vector.RaBitQStore>,
+  pub sym_cache_keys: Vec<str>,
+  pub sym_cache_vals: Vec<str>,
   pub db_reopen_needed: bool,
 }
 
@@ -41,6 +43,8 @@ pub fn new_session(root_path: str) -> McpSession {
     cached_bitmaps: .None,
     cached_spans: .None,
     cached_rabitq: .None,
+    sym_cache_keys: [],
+    sym_cache_vals: [],
     db_reopen_needed: false,
   }
 }
@@ -51,6 +55,28 @@ fn invalidate_session_cache(mut session: McpSession) {
   session.cached_bitmaps = .None
   session.cached_spans = .None
   session.cached_rabitq = .None
+  session.sym_cache_keys = []
+  session.sym_cache_vals = []
+}
+
+fn lookup_sym_cache(session: McpSession, key: str) -> Option<str> {
+  let i: u64 = 0
+  while i < session.sym_cache_keys.len() {
+    if session.sym_cache_keys[i] == key {
+      return .Some(session.sym_cache_vals[i].clone())
+    }
+    i = i + 1
+  }
+  .None
+}
+
+fn store_sym_cache(mut session: McpSession, key: str, val: str) {
+  if session.sym_cache_keys.len() >= 64 {
+    session.sym_cache_keys = []
+    session.sym_cache_vals = []
+  }
+  session.sym_cache_keys.push(key.clone())
+  session.sym_cache_vals.push(val.clone())
 }
 
 /// Ensures decoded Tier-0/Tier-1 artifacts (and optionally compact 1-bit RaBitQ `vectors.b1`) for `root` are cached in RAM.
@@ -172,10 +198,10 @@ pub fn initialize_result_json(protocol_version: str) -> str {
 /// Returns the concise MCP `tools/list` JSON schema for bseek's 5 progressive-disclosure tools.
 pub fn tools_list_result_json() -> str {
   let t1 = "{\"name\":\"bseek_tree\",\"description\":\"WizTree-style size-sorted folded directory tree in TOON format (supports multi-repo .bseek-workspace.json shards).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional root directory (defaults to server workspace)\"},\"repo\":{\"type\":\"string\",\"description\":\"Optional repo alias filter for multi-repo workspaces\"},\"depth\":{\"type\":\"integer\",\"description\":\"Max directory depth (default 3)\"},\"top\":{\"type\":\"integer\",\"description\":\"Max entries per directory (default 12)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"},\"rescan\":{\"type\":\"boolean\",\"description\":\"Force Tier-0 rescan before rendering\"}}}}"
-  let t2 = "{\"name\":\"bseek_query\",\"description\":\"Hybrid RRF search fusing BM25 FTS5 + 1-bit RaBitQ screening with positional pread Int8 rerank, exact extension filtering, and multi-repo workspace shards. Returns TOON rows with handles (c0 or repo:c0).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search keywords, identifiers, or plain-English question\"},\"mode\":{\"type\":\"string\",\"description\":\"Search mode: hybrid (default) | lex | sem\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"repo\":{\"type\":\"string\",\"description\":\"Optional comma-separated repo alias filter for multi-repo workspaces\"},\"ext\":{\"type\":\"string\",\"description\":\"Comma-separated exact extension filter (e.g. php,vue,ts,blood) or group (web,docs,cfg)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max hits (default 15)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"},\"rescan\":{\"type\":\"boolean\",\"description\":\"Force immediate filesystem sync bypassing 30s warm TTL\"}},\"required\":[\"query\"]}}"
+  let t2 = "{\"name\":\"bseek_query\",\"description\":\"Hybrid RRF search fusing BM25 FTS5 + 1-bit RaBitQ screening with positional pread Int8 rerank, exact extension filtering, and multi-repo workspace shards. Returns TOON rows with handles (c0 or repo:c0).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search keywords, identifiers, or plain-English question\"},\"mode\":{\"type\":\"string\",\"description\":\"Search mode: hybrid (default) | lex | sem\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"repo\":{\"type\":\"string\",\"description\":\"Optional comma-separated repo alias filter for multi-repo workspaces\"},\"ext\":{\"type\":\"string\",\"description\":\"Comma-separated exact extension filter (e.g. php,vue,ts,blood) or group (web,docs,cfg)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max hits (default 15)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"},\"rescan\":{\"type\":\"boolean\",\"description\":\"Bypass 30s warm TTL and run an incremental check for changed files\"},\"rebuild\":{\"type\":\"boolean\",\"description\":\"Force a full index rebuild from scratch\"}},\"required\":[\"query\"]}}"
   let t3 = "{\"name\":\"bseek_span\",\"description\":\"Verified positional pread disk reader fetching exact line-numbered source slices for chunk handles (c0 or repo:c0). Verifies mtime, line boundaries, and 64-bit body_hash.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Chunk handles such as ['c0','c4'] or ['ppl:c920','hrs:c12']\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 1200)\"},\"force\":{\"type\":\"boolean\",\"description\":\"Bypass session [UNCHANGED_IN_CONTEXT] dedup\"}},\"required\":[\"handles\"]}}"
-  let t4 = "{\"name\":\"bseek_symbol\",\"description\":\"Symbol definition, workspace-wide incoming caller lines (caller), outgoing callees, and same-file outline lookup (single or multi-repo).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"Symbol name or case-insensitive substring\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"repo\":{\"type\":\"string\",\"description\":\"Optional repo alias filter for multi-repo workspaces\"},\"ext\":{\"type\":\"string\",\"description\":\"Optional exact extension filter (e.g. php,vue,ts,blood)\"},\"callers_limit\":{\"type\":\"integer\",\"description\":\"Max incoming caller sites across workspace (default 20, 0 to skip)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"symbol\"]}}"
-  let t5 = "{\"name\":\"bseek_grep\",\"description\":\"Early-stop exact-line substring or word-bounded identifier search across single or multi-repo UTF-8 workspaces, returning 1-based line numbers and chunk handles.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Exact text or identifier to match\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"repo\":{\"type\":\"string\",\"description\":\"Optional repo alias filter for multi-repo workspaces\"},\"ext\":{\"type\":\"string\",\"description\":\"Optional exact extension filter (e.g. php,vue,ts,blood)\"},\"case_sensitive\":{\"type\":\"boolean\",\"description\":\"Match case exactly (default false)\"},\"word\":{\"type\":\"boolean\",\"description\":\"Require identifier word boundaries (default false)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max matching lines (default 30)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"pattern\"]}}"
+  let t4 = "{\"name\":\"bseek_symbol\",\"description\":\"Symbol definition, FTS5-accelerated workspace-wide incoming caller lines (caller), outgoing callees, and same-file outline lookup (single or multi-repo).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"Symbol name or case-insensitive substring\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"repo\":{\"type\":\"string\",\"description\":\"Optional repo alias filter for multi-repo workspaces\"},\"ext\":{\"type\":\"string\",\"description\":\"Optional exact extension filter (e.g. php,vue,ts,blood)\"},\"callers_limit\":{\"type\":\"integer\",\"description\":\"Max incoming caller sites across workspace (default 20, 0 to skip)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"symbol\"]}}"
+  let t5 = "{\"name\":\"bseek_grep\",\"description\":\"Early-stop exact-line literal or PCRE regex search across single or multi-repo UTF-8 workspaces, returning 1-based line numbers and chunk handles.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Literal text or PCRE regex pattern to match\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"repo\":{\"type\":\"string\",\"description\":\"Optional repo alias filter for multi-repo workspaces\"},\"ext\":{\"type\":\"string\",\"description\":\"Optional exact extension filter (e.g. php,vue,ts,blood)\"},\"regex\":{\"type\":\"boolean\",\"description\":\"Interpret pattern as a PCRE regular expression (default false)\"},\"case_sensitive\":{\"type\":\"boolean\",\"description\":\"Match case exactly (default false)\"},\"word\":{\"type\":\"boolean\",\"description\":\"Require identifier word boundaries (default false)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max matching lines (default 30, 0 for unlimited)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650, 0 for unlimited)\"}},\"required\":[\"pattern\"]}}"
   "{\"tools\":[${t1},${t2},${t3},${t4},${t5}]}"
 }
 
@@ -354,17 +380,99 @@ pub fn exec_bseek_symbol(
   exec_single_repo_symbol(session, root, query_sym, args_json)
 }
 
+fn symbol_cache_key(root: str, args_json: str) -> str {
+  let sym = bseek.mcp.jsonrpc.get_str_or(args_json, "symbol", "")
+  let repo = bseek.mcp.jsonrpc.get_str_or(args_json, "repo", "")
+  let ext = bseek.mcp.jsonrpc.get_str_or(args_json, "ext", "")
+  let cl = bseek.mcp.jsonrpc.get_u32_or(args_json, "callers_limit", 20)
+  let mt = bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 650)
+  "${root}|${repo}|${sym}|${ext}|${cl}|${mt}"
+}
+
+fn exec_bseek_symbol_cached(
+  mut session: McpSession,
+  args_json: str,
+) -> ToolOutput needs { std.sys.Fs } {
+  let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
+  let key = symbol_cache_key(root, args_json)
+  match lookup_sym_cache(session, key) {
+    .Some(cached) => return ToolOutput { text: cached, is_error: false },
+    .None => {},
+  }
+  let _ = ensure_session_cache(mut session, root, false)
+  let out = exec_bseek_symbol(session, args_json)
+  if !out.is_error {
+    store_sym_cache(mut session, key, out.text)
+  }
+  out
+}
+
+/// Executes `bseek_symbol` inside the persistent `sql.Db` MCP session using session cache + FTS5 caller prefiltering.
+fn exec_bseek_symbol_in_live_db(
+  mut session: McpSession,
+  args_json: str,
+) -> ToolOutput needs { std.sys.Fs, sql.Db } {
+  let query_sym = bseek.mcp.jsonrpc.get_str_or(args_json, "symbol", "")
+  if query_sym.trim().len() == 0 {
+    return ToolOutput { text: "error: missing required 'symbol' parameter", is_error: true }
+  }
+  let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
+  let key = symbol_cache_key(root, args_json)
+  match lookup_sym_cache(session, key) {
+    .Some(cached) => return ToolOutput { text: cached, is_error: false },
+    .None => {},
+  }
+
+  let is_ws = match bseek.store.workspace.load_workspace_config(root) {
+    .Some(_) => true,
+    .None => false,
+  }
+  if is_ws || root != session.root_path {
+    return exec_bseek_symbol_cached(mut session, args_json)
+  }
+
+  let _ = ensure_session_cache(mut session, root, false)
+  let callers_limit = bseek.mcp.jsonrpc.get_u32_or(args_json, "callers_limit", 20)
+  let out = if session.cache_root == root {
+    match session.cached_arena {
+      .Some(ca) => match session.cached_bitmaps {
+        .Some(cb) => match session.cached_spans {
+          .Some(cs) => {
+            let cfiles_opt: Option<Vec<u32>> = if callers_limit > 0 {
+              let scan = bseek.search.lexical.query_fts_candidate_files(query_sym, cs, ca.nodes.len())
+              if scan.narrowed { .Some(scan.file_ids) } else { .None }
+            } else {
+              .None
+            }
+            exec_bseek_symbol_with(session, root, ca, cb, cs, query_sym, args_json, cfiles_opt)
+          },
+          .None => exec_bseek_symbol(session, args_json),
+        },
+        .None => exec_bseek_symbol(session, args_json),
+      },
+      .None => exec_bseek_symbol(session, args_json),
+    }
+  } else {
+    exec_bseek_symbol(session, args_json)
+  }
+  if !out.is_error {
+    store_sym_cache(mut session, key, out.text)
+  }
+  out
+}
+
 fn exec_single_repo_symbol(
   session: McpSession,
   root: str,
   query_sym: str,
   args_json: str,
 ) -> ToolOutput needs { std.sys.Fs } {
+  let no_filter: Option<Vec<u32>> = .None
   if session.cache_root == root {
     match session.cached_arena {
       .Some(ca) => match session.cached_bitmaps {
         .Some(cb) => match session.cached_spans {
-          .Some(cs) => return exec_bseek_symbol_with(session, root, ca, cb, cs, query_sym, args_json),
+          .Some(cs) => return exec_bseek_symbol_with(session, root, ca, cb, cs, query_sym, args_json, no_filter),
           .None => {},
         },
         .None => {},
@@ -385,7 +493,7 @@ fn exec_single_repo_symbol(
     .Some(s) => s,
     .None => return ToolOutput { text: "error: no .bseek/chunks.bin found in '${root}' — run bseek -m scan first", is_error: true },
   }
-  exec_bseek_symbol_with(session, root, arena, bitmaps, spans, query_sym, args_json)
+  exec_bseek_symbol_with(session, root, arena, bitmaps, spans, query_sym, args_json, no_filter)
 }
 
 fn exec_bseek_symbol_with(
@@ -396,6 +504,7 @@ fn exec_bseek_symbol_with(
   spans: bseek.store.span.SpanStore,
   query_sym: str,
   args_json: str,
+  caller_files_opt: Option<Vec<u32>>,
 ) -> ToolOutput needs { std.sys.Fs } {
   let ext_filter = bseek.mcp.jsonrpc.get_str_or(args_json, "ext", "")
   let callers_limit = bseek.mcp.jsonrpc.get_u32_or(args_json, "callers_limit", 20)
@@ -485,7 +594,13 @@ fn exec_bseek_symbol_with(
   }
 
   let callers = if callers_limit > 0 {
-    bseek.search.refs.find_symbol_callers(root, arena, bitmaps, spans, caller_target, exact_def_ids, ext_filter, callers_limit)
+    match caller_files_opt {
+      .Some(fids) => {
+        let masked = bseek.search.lexical.mask_arena_to_files(arena, fids)
+        bseek.search.refs.find_symbol_callers(root, masked, bitmaps, spans, caller_target, exact_def_ids, ext_filter, callers_limit)
+      },
+      .None => bseek.search.refs.find_symbol_callers(root, arena, bitmaps, spans, caller_target, exact_def_ids, ext_filter, callers_limit),
+    }
   } else {
     []
   }
@@ -642,17 +757,31 @@ fn exec_single_repo_grep(
   let ext_filter = bseek.mcp.jsonrpc.get_str_or(args_json, "ext", "")
   let case_sensitive = bseek.mcp.jsonrpc.get_bool_field(args_json, "case_sensitive")
   let word_only = bseek.mcp.jsonrpc.get_bool_field(args_json, "word")
+  let is_regex = bseek.mcp.jsonrpc.get_bool_field(args_json, "regex")
   let limit = bseek.mcp.jsonrpc.get_u32_or(args_json, "limit", 30)
   let max_tokens = bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 650)
   let opts = bseek.search.refs.GrepOptions {
     case_sensitive: case_sensitive,
     word_only: word_only,
   }
+  let req = bseek.search.refs.GrepRequest {
+    pattern: pattern.clone(),
+    ext_filter: ext_filter.clone(),
+    case_sensitive: case_sensitive,
+    word_only: word_only,
+    is_regex: is_regex,
+    limit: limit,
+    max_tokens: max_tokens,
+  }
 
   if session.cache_root == root {
     match session.cached_arena {
       .Some(ca) => match session.cached_bitmaps {
         .Some(cb) => {
+          if is_regex || limit == 0 || max_tokens == 0 {
+            let res = bseek.search.refs.grep_workspace_checked(root, ca, cb, session.cached_spans, req)
+            return ToolOutput { text: res.text, is_error: res.is_error }
+          }
           let toon = bseek.search.refs.grep_workspace_toon(
             root,
             ca,
@@ -688,6 +817,10 @@ fn exec_single_repo_grep(
     .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
   }
   let spans_opt = bseek.store.span.load_spans(root)
+  if is_regex || limit == 0 || max_tokens == 0 {
+    let res = bseek.search.refs.grep_workspace_checked(root, arena, bitmaps, spans_opt, req)
+    return ToolOutput { text: res.text, is_error: res.is_error }
+  }
   let toon = bseek.search.refs.grep_workspace_toon(
     root,
     arena,
@@ -1202,8 +1335,10 @@ fn exec_bseek_query_in_live_db(
     return exec_bseek_query(mut session, args_json)?
   }
 
-  let force_rescan = bseek.mcp.jsonrpc.get_bool_field(args_json, "rescan")
-  if is_within_warm_ttl(session, root, force_rescan) {
+  let check_dirty = bseek.mcp.jsonrpc.get_bool_field(args_json, "rescan")
+  let force_rebuild = bseek.mcp.jsonrpc.get_bool_field(args_json, "rebuild")
+  let bypass_ttl = check_dirty || force_rebuild
+  if is_within_warm_ttl(session, root, bypass_ttl) {
     match run_session_cached_query_in_db(mut session, root, args_json)? {
       .Some(cached_out) => return cached_out,
       .None => {},
@@ -1211,7 +1346,7 @@ fn exec_bseek_query_in_live_db(
   }
 
   try {
-    let report = bseek.store.incremental.sync_workspace_in_db(root, force_rescan)?
+    let report = bseek.store.incremental.sync_workspace_in_db(root, force_rebuild)?
     apply_sync_report_to_session(mut session, root, report)
     match run_session_cached_query_in_db(mut session, root, args_json)? {
       .Some(cached_out) => cached_out,
@@ -1232,6 +1367,7 @@ pub struct FederatedQuerySpec {
   pub limit: u32,
   pub max_tokens: u32,
   pub force_rescan: bool,
+  pub force_rebuild: bool,
 }
 
 fn query_one_repo_hits(
@@ -1239,9 +1375,9 @@ fn query_one_repo_hits(
   spec: FederatedQuerySpec,
 ) -> Vec<bseek.types.SearchHit> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
   let db_path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(repo_path, ".bseek"), "lexical.sqlite")
-  if spec.force_rescan || !(std.sys.Fs.exists(db_path) ?? false) {
+  if spec.force_rescan || spec.force_rebuild || !(std.sys.Fs.exists(db_path) ?? false) {
     let _ = try {
-      let _rep = bseek.store.incremental.sync_workspace(repo_path, spec.force_rescan)?
+      let _rep = bseek.store.incremental.sync_workspace(repo_path, spec.force_rebuild)?
       true
     } catch {
       std.sys.IoError { .. } => false,
@@ -1312,7 +1448,9 @@ pub fn exec_bseek_query(
   }
 
   let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
-  let force_rescan = bseek.mcp.jsonrpc.get_bool_field(args_json, "rescan")
+  let check_dirty = bseek.mcp.jsonrpc.get_bool_field(args_json, "rescan")
+  let force_rebuild = bseek.mcp.jsonrpc.get_bool_field(args_json, "rebuild")
+  let bypass_ttl = check_dirty || force_rebuild
   match bseek.store.workspace.load_workspace_config(root) {
     .Some(ws_cfg) => {
       let spec = FederatedQuerySpec {
@@ -1322,7 +1460,8 @@ pub fn exec_bseek_query(
         repo_filter: bseek.mcp.jsonrpc.get_str_or(args_json, "repo", ""),
         limit: bseek.mcp.jsonrpc.get_u32_or(args_json, "limit", 15),
         max_tokens: bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 650),
-        force_rescan: force_rescan,
+        force_rescan: check_dirty,
+        force_rebuild: force_rebuild,
       }
       return exec_federated_query(root, ws_cfg, spec)?
     },
@@ -1333,7 +1472,7 @@ pub fn exec_bseek_query(
     "lexical.sqlite",
   )
 
-  if is_within_warm_ttl(session, root, force_rescan) {
+  if is_within_warm_ttl(session, root, bypass_ttl) {
     match try_cached_query(mut session, root, db_path, args_json)? {
       .Some(cached_out) => return cached_out,
       .None => {},
@@ -1341,7 +1480,7 @@ pub fn exec_bseek_query(
   }
 
   try {
-    let report = bseek.store.incremental.sync_workspace(root, force_rescan)?
+    let report = bseek.store.incremental.sync_workspace(root, force_rebuild)?
     apply_sync_report_to_session(mut session, root, report)
     if root == session.root_path {
       session.db_reopen_needed = true
@@ -1436,11 +1575,7 @@ pub fn handle_line(
         },
       },
       "bseek_span" => exec_bseek_span(mut session, args_json),
-      "bseek_symbol" => {
-        let sym_root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
-        let _ = ensure_session_cache(mut session, sym_root, false)
-        exec_bseek_symbol(session, args_json)
-      },
+      "bseek_symbol" => exec_bseek_symbol_cached(mut session, args_json),
       "bseek_grep" => {
         let grep_root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
         let _ = ensure_session_cache(mut session, grep_root, false)
@@ -1502,11 +1637,7 @@ fn handle_line_in_db(
         },
       },
       "bseek_span" => exec_bseek_span_in_live_db(mut session, args_json),
-      "bseek_symbol" => {
-        let sym_root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
-        let _ = ensure_session_cache(mut session, sym_root, false)
-        exec_bseek_symbol(session, args_json)
-      },
+      "bseek_symbol" => exec_bseek_symbol_in_live_db(mut session, args_json),
       "bseek_grep" => {
         let grep_root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
         let _ = ensure_session_cache(mut session, grep_root, false)

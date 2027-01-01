@@ -1,0 +1,171 @@
+/// Feature tests for Round 4 fixes & CLI grep parity:
+/// 1) `ext="blade.php"` never starved by high-frequency terms (`html`) in other extensions,
+/// 2) `bseek_query` `rescan: true` runs fast incremental diff while `rebuild: true` forces full rebuild,
+/// 3) `bseek_symbol` uses FTS5 candidate-file prefiltering + session cache (invalidated on edits),
+/// 4) `pkg/regex` PCRE grep (`load_arena|load_spans`, invalid regex error) + CLI exit codes (0/1/2), `-k fresh`, `-n 0 -t 0`.
+namespace bseek.tests.feature.round4_regex_symbol_cache
+
+test "ext=blade.php is not starved when hundreds of other files contain a high-frequency term like html" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "blade_starve_repo"
+    std.sys.Fs.make_dir_all("${root}/resources/views")?
+    std.sys.Fs.make_dir_all("${root}/resources/js")?
+
+    std.sys.write_text(
+      "${root}/resources/views/app.blade.php",
+      "<!DOCTYPE html>\n<html lang=\"en\">\n<head><title>App</title></head>\n<body></body>\n</html>\n",
+    )?
+
+    // Create 220 TS files packed with `html` so a narrow FTS5 LIMIT (e.g. 180) would starve `app.blade.php`!
+    let i: u32 = 0
+    while i < 220 {
+      std.sys.write_text(
+        "${root}/resources/js/comp_${i}.ts",
+        "export function renderHtml_${i}() {\n  const html = '<div>html html html</div>';\n  return html;\n}\n",
+      )?
+      i = i + 1
+    }
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+    let hits = bseek.search.lexical.query_lexical("html", scanned.arena, scanned.bitmaps, spans, "blade.php", 10)?
+    assert hits.len() >= 1
+    assert hits[0].rel_path == "resources/views/app.blade.php"
+  }
+}
+
+test "bseek_query rescan=true performs incremental diff preserving chunk IDs while rebuild=true forces full rebuild" {
+  provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    let root = "rescan_inc_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text("${root}/src/alpha.blood", "namespace alpha\n\npub fn alpha_keep_v1() -> u32 {\n  1\n}\n")?
+    std.sys.write_text("${root}/src/beta.blood", "namespace beta\n\npub fn beta_stable() -> u32 {\n  2\n}\n")?
+
+    let _init = bseek.store.incremental.sync_workspace(root, true)?
+    let session = bseek.mcp.server.new_session(root)
+
+    // Warm up session and record `beta_stable`'s chunk ID
+    let q0 = bseek.mcp.server.exec_bseek_query(mut session, "{\"query\":\"beta_stable\",\"mode\":\"lex\"}")?
+    assert !q0.is_error
+    assert q0.text.contains("beta_stable")
+
+    // Modify alpha.blood (inside 30s warm TTL) and call `rescan: true` -> incremental patch creates tombstones (not full rebuild!)
+    std.sys.write_text("${root}/src/alpha.blood", "namespace alpha\n\npub fn alpha_updated_v2() -> u32 {\n  999\n}\n")?
+    let q_inc = bseek.mcp.server.exec_bseek_query(mut session, "{\"query\":\"alpha_updated_v2\",\"mode\":\"lex\",\"rescan\":true}")?
+    assert !q_inc.is_error
+    assert q_inc.text.contains("alpha_updated_v2")
+
+    // Because `rescan: true` did an incremental patch (NOT a full rebuild), `chunks.bin` still holds tombstones for old alpha chunks
+    let sp_after_inc = match bseek.store.span.load_spans(root) {
+      .Some(s) => s,
+      .None => {
+        assert false
+        bseek.store.span.new_span_store()
+      },
+    }
+    let stats_inc = bseek.store.incremental.chunk_stats(sp_after_inc)
+    assert stats_inc.tombstones > 0
+
+    // Now pass explicit `rebuild: true` -> forces full rebuild with 0 tombstones!
+    let q_reb = bseek.mcp.server.exec_bseek_query(mut session, "{\"query\":\"alpha_updated_v2\",\"mode\":\"lex\",\"rebuild\":true}")?
+    assert !q_reb.is_error
+    assert q_reb.text.contains("alpha_updated_v2")
+    let sp_after_reb = match bseek.store.span.load_spans(root) {
+      .Some(s) => s,
+      .None => {
+        assert false
+        bseek.store.span.new_span_store()
+      },
+    }
+    let stats_reb = bseek.store.incremental.chunk_stats(sp_after_reb)
+    assert stats_reb.tombstones == 0
+  }
+}
+
+test "bseek_symbol uses FTS5 candidate-file prefiltering and caches results across persistent MCP calls" {
+  provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    let root = "sym_fts_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text("${root}/src/target.blood", "namespace target\n\npub fn target_engine() -> u32 {\n  7\n}\n")?
+    std.sys.write_text("${root}/src/caller.blood", "namespace caller\n\npub fn invoke_it() -> u32 {\n  target_engine()\n}\n")?
+    std.sys.write_text("${root}/src/unrelated.blood", "namespace unrelated\n\npub fn other_work() -> u32 {\n  1\n}\n")?
+
+    let _sync = bseek.store.incremental.sync_workspace(root, true)?
+    let arena = match bseek.scanner.walk.load_arena(root) {
+      .Some(a) => a,
+      .None => {
+        assert false
+        bseek.store.arena.new_arena(root)
+      },
+    }
+    let spans = match bseek.store.span.load_spans(root) {
+      .Some(s) => s,
+      .None => {
+        assert false
+        bseek.store.span.new_span_store()
+      },
+    }
+    let db_path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "lexical.sqlite")
+    let scan = provide { sql.sqlite.Open(db_path, .{}) } {
+      bseek.search.lexical.query_fts_candidate_files("target_engine", spans, arena.nodes.len())
+    }
+    assert scan.narrowed
+    assert scan.detail == "fts5"
+    // Only target.blood and caller.blood mention `target_engine` (unrelated.blood is excluded!)
+    assert scan.file_ids.len() == 2
+
+    // Persistent MCP serve_stdio runs FTS5-narrowed symbol lookup on call 1 and serves call 2 from session RAM cache
+    let reqs = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_symbol\",\"arguments\":{\"symbol\":\"target_engine\"}}}\n"
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_symbol\",\"arguments\":{\"symbol\":\"target_engine\"}}}\n")
+    std.sys.Stdio.Capture.feed_text(reqs)
+    bseek.mcp.server.serve_stdio(root)?
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    assert out.contains("caller.blood:4")
+    assert out.contains("|caller")
+    assert !out.contains("\"isError\":true")
+  }
+}
+
+test "pkg/regex grep supports alternation, word boundaries, invalid regex errors, fresh scans, unlimited output, and CLI exit codes" {
+  provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    let root = "regex_grep_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text(
+      "${root}/src/store.blood",
+      "namespace store\n\npub fn load_arena() -> u32 { 1 }\npub fn load_spans() -> u32 { 2 }\npub fn save_other() -> u32 { 3 }\n",
+    )?
+
+    let _sync = bseek.store.incremental.sync_workspace(root, true)?
+    let session = bseek.mcp.server.new_session(root)
+
+    // 1. MCP bseek_grep with regex=true matches alternation `load_arena|load_spans`
+    let rg = bseek.mcp.server.exec_bseek_grep(
+      session,
+      "{\"pattern\":\"load_arena|load_spans\",\"regex\":true,\"ext\":\"blood\"}",
+    )
+    assert !rg.is_error
+    assert rg.text.contains("load_arena")
+    assert rg.text.contains("load_spans")
+    assert !rg.text.contains("save_other")
+
+    // 2. Invalid regex returns clean isError=true without crashing
+    let bad = bseek.mcp.server.exec_bseek_grep(session, "{\"pattern\":\"(unclosed\",\"regex\":true}")
+    assert bad.is_error
+    assert bad.text.contains("invalid regex")
+
+    // 3. CLI exit codes: 0 when matched, 1 when 0 matches, 2 when invalid regex
+    let a_ok: bseek.CliArgs = cli.parse(["-m", "rgrep", "-p", root.clone(), "-n", "0", "-t", "0", "load_arena|load_spans"])?
+    assert bseek.run_cli_exit_code(a_ok)? == 0
+
+    let a_miss: bseek.CliArgs = cli.parse(["-m", "grep", "-p", root.clone(), "zz_no_such_pattern_999"])?
+    assert bseek.run_cli_exit_code(a_miss)? == 1
+
+    let a_bad: bseek.CliArgs = cli.parse(["-m", "rgrep", "-p", root.clone(), "[invalid"])?
+    assert bseek.run_cli_exit_code(a_bad)? == 2
+
+    // 4. New file written AFTER scan is visible immediately with `-k fresh`
+    std.sys.write_text("${root}/src/brand_new.blood", "namespace fresh\n\npub fn fresh_unscanned_fn() -> u32 { 42 }\n")?
+    let a_fresh: bseek.CliArgs = cli.parse(["-m", "grep", "-p", root.clone(), "-k", "fresh", "fresh_unscanned_fn"])?
+    assert bseek.run_cli_exit_code(a_fresh)? == 0
+  }
+}

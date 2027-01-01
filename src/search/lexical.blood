@@ -651,7 +651,12 @@ pub fn query_lexical(
       tombstones = tombstones + 1
     }
   }
-  let base_fetch = if ef.is_active { limit * 12 } else { limit * 6 }
+  let base_fetch: u32 = if ef.is_active {
+    let scaled = limit * 64
+    if scaled < 8192 { 8192 } else { scaled }
+  } else {
+    limit * 6
+  }
   let fetch_limit: i64 = (base_fetch + tombstones).to_i64()
 
   let cand_cids: Vec<u32> = []
@@ -786,4 +791,165 @@ pub fn query_lexical(
     hi = hi + 1
   }
   diversify_hits(hits, limit)
+}
+@derive(Copy, sql.Row)
+struct FtsCandidateRow {
+  pub chunk_id: i64,
+}
+
+struct FtsRowsOutcome {
+  ok: bool,
+  rows: Vec<FtsCandidateRow>,
+  detail: str,
+}
+
+/// Candidate file-ID set narrowed via SQLite FTS5 before scanning caller lines on disk.
+pub struct CandidateFileScan {
+  pub narrowed: bool,
+  pub file_ids: Vec<u32>,
+  pub detail: str,
+}
+
+fn extract_bare_ident_for_fts(sym: str) -> str {
+  let trimmed = sym.trim()
+  let len = trimmed.len()
+  let end = if trimmed.ends_with("+") && len > 1 { len - 1 } else { len }
+  let i = end
+  while i > 0 {
+    i = i - 1
+    let b = trimmed.byte(i)
+    if b == 46 || b == 92 || b == 58 {
+      return trimmed[(i + 1)..end].clone()
+    }
+  }
+  trimmed[0..end].clone()
+}
+
+fn is_ascii_ident_for_fts(s: str) -> bool {
+  let len = s.len()
+  if len < 2 {
+    return false
+  }
+  let has_alnum = false
+  let i: u64 = 0
+  while i < len {
+    let b = s.byte(i)
+    let is_alnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+    if is_alnum {
+      has_alnum = true
+    } else if b != 95 {
+      return false
+    }
+    i = i + 1
+  }
+  has_alnum
+}
+
+/// Uses contentless FTS5 (`chunks_fts`) to narrow incoming-caller disk scans to only files mentioning `target_symbol`.
+/// Falls back cleanly (`narrowed: false`) for short/non-ASCII identifiers, capped high-frequency terms, or missing tables.
+pub fn query_fts_candidate_files(
+  target_symbol: str,
+  spans: bseek.store.span.SpanStore,
+  arena_node_count: u64,
+) -> CandidateFileScan needs { sql.Db } {
+  let bare = extract_bare_ident_for_fts(target_symbol)
+  if !is_ascii_ident_for_fts(bare) {
+    return CandidateFileScan { narrowed: false, file_ids: [], detail: "non_ident" }
+  }
+
+  let match_expr = "\"${bare}\""
+  let outcome = try {
+    let rows: Vec<FtsCandidateRow> = sql.query_as(
+      "SELECT (rowid - 1) AS chunk_id FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT 4000",
+      [sql.text(match_expr)],
+    )?
+    FtsRowsOutcome { ok: true, rows: rows, detail: "ok" }
+  } catch {
+    err => FtsRowsOutcome { ok: false, rows: [], detail: "fts_unavailable (${err})" },
+  }
+
+  if !outcome.ok {
+    return CandidateFileScan { narrowed: false, file_ids: [], detail: outcome.detail }
+  }
+  if outcome.rows.len() >= 4000 {
+    return CandidateFileScan { narrowed: false, file_ids: [], detail: "capped" }
+  }
+
+  let seen: Vec<u8> = []
+  let si: u64 = 0
+  while si < arena_node_count {
+    seen.push(0)
+    si = si + 1
+  }
+
+  let file_ids: Vec<u32> = []
+  for r in outcome.rows {
+    if r.chunk_id >= 0 {
+      let cid = r.chunk_id.to_u64()
+      if cid < spans.records.len() {
+        let rec = spans.records[cid]
+        if !bseek.store.incremental.is_tombstone(rec) {
+          let fid_u = rec.span.file_id.to_u64()
+          if fid_u < arena_node_count && seen[fid_u] == 0 {
+            seen[fid_u] = 1
+            file_ids.push(rec.span.file_id)
+          }
+        }
+      }
+    }
+  }
+
+  CandidateFileScan {
+    narrowed: true,
+    file_ids: file_ids,
+    detail: "fts5",
+  }
+}
+
+/// Returns a shallow copy of `arena` whose non-directory nodes outside `allowed_fids` are masked out (`size_bytes = 0`),
+/// preserving parent-pointer paths while letting `find_symbol_callers` skip non-candidate files in O(1).
+pub fn mask_arena_to_files(
+  arena: bseek.store.arena.FileArena,
+  allowed_fids: Vec<u32>,
+) -> bseek.store.arena.FileArena {
+  let n = arena.nodes.len()
+  let keep: Vec<u8> = []
+  let ki: u64 = 0
+  while ki < n {
+    keep.push(0)
+    ki = ki + 1
+  }
+  for fid in allowed_fids {
+    let fi = fid.to_u64()
+    if fi < n {
+      keep[fi] = 1
+    }
+  }
+
+  let nodes: Vec<bseek.types.FileNode> = []
+  let i: u64 = 0
+  while i < n {
+    let node = arena.nodes[i]
+    if bseek.store.arena.is_dir_node(node) || keep[i] == 1 {
+      nodes.push(node)
+    } else {
+      nodes.push(bseek.types.FileNode {
+        parent_idx: node.parent_idx,
+        name_offset: node.name_offset,
+        name_len: node.name_len,
+        ext_id: 99,
+        flags: node.flags,
+        size_bytes: 0,
+        mtime_unix: node.mtime_unix,
+      })
+    }
+    i = i + 1
+  }
+
+  bseek.store.arena.FileArena {
+    root_path: arena.root_path.clone(),
+    nodes: nodes,
+    names: arena.names.clone(),
+    total_bytes: arena.total_bytes,
+  }
 }
