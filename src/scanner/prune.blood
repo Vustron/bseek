@@ -1,6 +1,6 @@
-/// Tier-0 `.gitignore` rule matcher and thin pruned-scan wrapper delegating to `walk.blood`.
 namespace bseek.scanner.prune
 
+/// Tier-0 `.gitignore` rule matcher and thin pruned-scan wrapper delegating to `walk.blood`.
 /// Tier-0 scan snapshot produced with `.gitignore` pruning applied during traversal.
 pub struct PrunedScan {
   pub arena: bseek.store.arena.FileArena,

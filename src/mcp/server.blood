@@ -40,12 +40,27 @@ pub fn mark_chunk_seen(mut session: McpSession, chunk_id: u32) {
   }
 }
 
-/// Returns the MCP `initialize` result JSON with concise progressive-disclosure instructions.
-pub fn initialize_result_json() -> str {
+/// MCP protocol versions this tools-only server can speak.
+pub fn supported_protocol_versions() -> Vec<str> {
+  ["2025-06-18", "2025-03-26", "2024-11-05"]
+}
+
+/// Echoes the client's protocol version when supported, otherwise the latest supported one.
+pub fn negotiate_protocol_version(requested: str) -> str {
+  for version in supported_protocol_versions() {
+    if version == requested {
+      return version.clone()
+    }
+  }
+  "2025-06-18"
+}
+
+/// Returns the MCP initialize result JSON with concise progressive-disclosure instructions.
+pub fn initialize_result_json(protocol_version: str) -> str {
   let instr = bseek.mcp.jsonrpc.json_string(
     "Use progressive disclosure: 1) bseek_tree for disk/folder map, 2) bseek_query or bseek_symbol for TOON hit handles (c0, c4), 3) bseek_span to read exact source lines on demand."
   )
-  "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bseek\",\"version\":\"0.1.0\"},\"instructions\":${instr}}"
+  "{\"protocolVersion\":\"$protocol_version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bseek\",\"version\":\"0.1.0\"},\"instructions\":${instr}}"
 }
 
 /// Returns the concise MCP `tools/list` JSON schema for bseek's 4 progressive-disclosure tools.
@@ -267,14 +282,17 @@ pub fn exec_bseek_span(
 
   let out = ""
   let to_fetch: Vec<u32> = []
+  let unresolved = false
 
   for raw in raw_handles {
     match bseek.store.span.parse_chunk_handle(raw) {
       .Some(cid) => {
         if cid.to_u64() >= spans.records.len() {
           out.push("# c${cid}: out of range\n")
+          unresolved = true
         } else if bseek.store.incremental.is_tombstone(spans.records[cid.to_u64()]) {
           out.push("# c${cid}: deleted/stale\n")
+          unresolved = true
         } else if !force && is_chunk_seen(session, cid) {
           let rec = spans.records[cid.to_u64()]
           let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
@@ -286,6 +304,7 @@ pub fn exec_bseek_span(
       },
       .None => {
         out.push("# invalid handle '${raw}'\n")
+        unresolved = true
       },
     }
   }
@@ -300,7 +319,8 @@ pub fn exec_bseek_span(
     }
   }
 
-  ToolOutput { text: out, is_error: false }
+  // Any invalid, out-of-range, or stale handle marks the call as an error; spans that did resolve are still returned.
+  ToolOutput { text: out, is_error: unresolved }
 }
 
 /// Executes `bseek_query` using an already-provided `sql.Db` layer (enables hermetic `sql.sqlite.Memory` tests).
@@ -386,6 +406,11 @@ pub fn exec_bseek_query(
   mut session: McpSession,
   args_json: str,
 ) -> ToolOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+  let query_text = bseek.mcp.jsonrpc.get_str_or(args_json, "query", "")
+  if query_text.trim().len() == 0 {
+    return ToolOutput { text: "error: missing required 'query' parameter", is_error: true }
+  }
+
   let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path)
   let db_path = bseek.scanner.walk.join_path(
     bseek.scanner.walk.join_path(root, ".bseek"),
@@ -441,7 +466,9 @@ pub fn handle_line(
     if req.is_notification {
       return .None
     }
-    return .Some(bseek.mcp.jsonrpc.ok_response(req.id_raw, initialize_result_json()))
+    let requested = bseek.mcp.jsonrpc.get_str_or(req.params_raw, "protocolVersion", "")
+    let version = negotiate_protocol_version(requested)
+    return .Some(bseek.mcp.jsonrpc.ok_response(req.id_raw, initialize_result_json(version)))
   }
 
   if req.is_notification || req.method.starts_with("notifications/") {

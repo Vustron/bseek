@@ -1,6 +1,6 @@
-/// Dense neural embedding backend (Ollama/OpenAI JSON codec, sidecar loader, and concept bridge).
 namespace bseek.search.embed
 
+/// Dense neural embedding backend (Ollama/OpenAI JSON codec, sidecar loader, and concept bridge).
 /// Configuration persisted in `.bseek/embed.json` controlling dense vs built-in Int8 embeddings.
 pub struct EmbedConfig {
   pub backend: str,

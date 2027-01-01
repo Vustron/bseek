@@ -1,6 +1,6 @@
-/// Nanosecond benchmark suite using `std.perf.now_ns()` covering scan, patch, vector, and hash stages.
 namespace bseek.bench.suite
 
+/// Nanosecond benchmark suite using `std.perf.now_ns()` covering scan, patch, vector, and hash stages.
 /// Measured nanosecond timings from one synthetic multi-file benchmark pass.
 @derive(Copy, Eq, Show)
 pub struct BenchReport {

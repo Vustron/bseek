@@ -1,6 +1,6 @@
-/// Tier-2 Int8 quantized semantic vector index (`.bseek/vectors.i8`) and hybrid RRF retrieval.
 namespace bseek.search.vector
 
+/// Tier-2 Int8 quantized semantic vector index (`.bseek/vectors.i8`) and hybrid RRF retrieval.
 /// Vector dimensionality (512 signed Int8 lanes = 128 packed u32 words = 512 bytes per chunk).
 pub fn vector_dims() -> u64 {
   512

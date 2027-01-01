@@ -1,6 +1,6 @@
-/// Per-file incremental patching across `chunks.bin`, `lexical.sqlite`, and `vectors.i8`.
 namespace bseek.store.incremental
 
+/// Per-file incremental patching across `chunks.bin`, `lexical.sqlite`, and `vectors.i8`.
 /// Sentinel `kind_id` marking a deleted or superseded chunk slot in `chunks.bin` and `chunks_fts`.
 pub fn tombstone_kind() -> u16 {
   65535

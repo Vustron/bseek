@@ -1,6 +1,6 @@
-/// Incremental workspace fingerprint manifest (`.bseek/manifest.bin`) and `.gitignore` filter.
 namespace bseek.store.manifest
 
+/// Incremental workspace fingerprint manifest (`.bseek/manifest.bin`) and `.gitignore` filter.
 /// Single indexed file fingerprint tracked for incremental change detection.
 @derive(Copy, Eq, Show)
 pub struct FileFingerprint {

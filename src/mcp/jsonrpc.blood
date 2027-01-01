@@ -81,90 +81,18 @@ fn skip_ws(s: str, pos: u64) -> u64 {
 }
 
 /// Given `pos` pointing at the opening `"` of a JSON string, returns decoded text and next index.
+/// Decoding goes through `std.json.get_str`, which expands `\uXXXX` and surrogate pairs to UTF-8.
 fn parse_json_string(s: str, pos: u64) -> Option<ParsedStr> {
   let len = s.len()
   if pos >= len || s.byte(pos) != 34 {
     return .None
   }
-  let out = ""
-  let i = pos + 1
-  let run_start = i
-
-  while i < len {
-    let b = s.byte(i)
-    if b == 34 {
-      if i > run_start {
-        out.push(s[run_start..i].clone())
-      }
-      return .Some(ParsedStr { value: out, next: i + 1 })
-    }
-    if b == 92 {
-      if i > run_start {
-        out.push(s[run_start..i].clone())
-      }
-      if i + 1 >= len {
-        return .None
-      }
-      let esc = s.byte(i + 1)
-      if esc == 34 {
-        out.push("\"")
-        i = i + 2
-      } else if esc == 92 {
-        out.push("\\")
-        i = i + 2
-      } else if esc == 47 {
-        out.push("/")
-        i = i + 2
-      } else if esc == 110 {
-        out.push("\n")
-        i = i + 2
-      } else if esc == 114 {
-        out.push("\r")
-        i = i + 2
-      } else if esc == 116 {
-        out.push("\t")
-        i = i + 2
-      } else if esc == 117 && i + 5 < len {
-        let hi = hex_nibble(s.byte(i + 2))
-        let hi2 = hex_nibble(s.byte(i + 3))
-        let lo = hex_nibble(s.byte(i + 4))
-        let lo2 = hex_nibble(s.byte(i + 5))
-        if hi == 0 && hi2 == 0 && lo < 8 && lo2 < 16 {
-          let code = (lo * 16) + lo2
-          if code == 10 {
-            out.push("\n")
-          } else if code == 9 {
-            out.push("\t")
-          } else if code >= 32 && code < 127 {
-            out.push(ascii_char(code))
-          }
-        }
-        i = i + 6
-      } else {
-        i = i + 2
-      }
-      run_start = i
-    } else {
-      i = i + 1
-    }
+  let bytes = std.bytes.of_str(s)
+  let at = pos
+  let decoded = std.json.get_str(bytes.view_of(), mut at) catch {
+    std.json.Bad { .. } => return .None,
   }
-  .None
-}
-
-fn hex_nibble(b: u8) -> u32 {
-  if b >= 48 && b <= 57 { return (b - 48).to_u32() }
-  if b >= 65 && b <= 70 { return (b - 55).to_u32() }
-  if b >= 97 && b <= 102 { return (b - 87).to_u32() }
-  99
-}
-
-fn ascii_char(code: u32) -> str {
-  let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-  if code < 32 || code > 126 {
-    return ""
-  }
-  let idx = (code - 32).to_u64()
-  table[idx..(idx + 1)].clone()
+  .Some(ParsedStr { value: decoded, next: at })
 }
 
 /// Advances past one balanced JSON value (object, array, string, number, bool, null).

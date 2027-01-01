@@ -1,0 +1,129 @@
+namespace bseek.tests.mcp_bugfix
+
+fn decoded_symbol(json: str) -> str {
+  match bseek.mcp.jsonrpc.get_str_field(json, "symbol") {
+    .Some(value) => value,
+    .None => "",
+  }
+}
+
+fn seed_repo(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+  std.sys.Fs.make_dir_all("$root/src")?
+  let src = "namespace auth\n\npub fn verify_token(x: str) -> bool {\n  x.len() > 4\n}\n"
+  std.sys.write_text("$root/src/jwt.blood", src)?
+  let scanned = bseek.scanner.walk.scan_tree(root)?
+  bseek.scanner.walk.save_tier0(root, scanned.arena, scanned.bitmaps)?
+  let fid: u32 = 0
+  let i: u64 = 0
+  while i < scanned.arena.nodes.len() {
+    if bseek.store.arena.node_name(scanned.arena, i.to_u32()) == "jwt.blood" {
+      fid = i.to_u32()
+    }
+    i = i + 1
+  }
+  let chunks = bseek.extract.chunker.chunk_text(fid, "jwt.blood", src, 60)
+  let span_store = bseek.store.span.new_span_store()
+  for ch in chunks {
+    let _ = bseek.store.span.push_chunk(mut span_store, ch.span, ch.kind_id, ch.symbol)
+  }
+  bseek.store.span.save_spans(root, span_store)?
+}
+
+test "jsonrpc decodes u00e9 and surrogate pairs into utf8" {
+  let eacute = decoded_symbol("{\"symbol\":\"zz_missing_\\u00e9\"}")
+  assert eacute == "zz_missing_é"
+  assert eacute.len() == 13
+
+  let grin = decoded_symbol("{\"symbol\":\"\\uD83D\\uDE00\"}")
+  assert grin == "😀"
+  assert grin.len() == 4
+
+  let ascii = decoded_symbol("{\"symbol\":\"\\u0041\\n\\t\\\"\"}")
+  assert ascii == "A\n\t\""
+
+  let lone = decoded_symbol("{\"symbol\":\"\\uD83D\"}")
+  let lone_low = decoded_symbol("{\"symbol\":\"\\uDE00\"}")
+  assert lone == "�"
+  assert lone_low == lone
+}
+
+test "bseek_span sets isError when handles are invalid or out of range" {
+  provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    seed_repo("repo")?
+    let session = bseek.mcp.server.new_session("repo")
+
+    let bad = match bseek.mcp.server.handle_line(
+      mut session,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"bad\",\"c999999\"]}}}",
+    ) {
+      .Some(resp) => resp,
+      .None => "",
+    }
+    assert bad.contains("\"isError\":true")
+    assert bad.contains("invalid handle")
+    assert bad.contains("out of range")
+
+    let mixed = match bseek.mcp.server.handle_line(
+      mut session,
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c1\",\"bad\"]}}}",
+    ) {
+      .Some(resp) => resp,
+      .None => "",
+    }
+    assert mixed.contains("\"isError\":true")
+    assert mixed.contains("invalid handle")
+    assert mixed.contains("jwt.blood")
+
+    let ok = match bseek.mcp.server.handle_line(
+      mut session,
+      "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c1\"],\"force\":true}}}",
+    ) {
+      .Some(resp) => resp,
+      .None => "",
+    }
+    assert ok.contains("\"isError\":false")
+    assert ok.contains("jwt.blood")
+  }
+}
+
+test "bseek_query missing query does not create an index" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+    std.sys.Fs.make_dir_all("fresh")?
+    std.sys.write_text("fresh/a.blood", "pub fn a() -> u32 {\n  1\n}\n")?
+    let session = bseek.mcp.server.new_session("fresh")
+    let out = bseek.mcp.server.exec_bseek_query(mut session, "{}")?
+    assert out.is_error
+    assert out.text.contains("missing required 'query' parameter")
+    assert !(std.sys.Fs.exists("fresh/.bseek") ?? false)
+  }
+}
+
+test "initialize echoes a supported protocol version and otherwise returns the latest" {
+  provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    let session = bseek.mcp.server.new_session(".")
+    let latest = match bseek.mcp.server.handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}") {
+      .Some(r) => r,
+      .None => "",
+    }
+    assert latest.contains("\"protocolVersion\":\"2025-06-18\"")
+    assert latest.contains("\"capabilities\":{\"tools\":{}}")
+
+    let march = match bseek.mcp.server.handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}") {
+      .Some(r) => r,
+      .None => "",
+    }
+    assert march.contains("\"protocolVersion\":\"2025-03-26\"")
+
+    let older = match bseek.mcp.server.handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}") {
+      .Some(r) => r,
+      .None => "",
+    }
+    assert older.contains("\"protocolVersion\":\"2024-11-05\"")
+
+    let unknown = match bseek.mcp.server.handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}") {
+      .Some(r) => r,
+      .None => "",
+    }
+    assert unknown.contains("\"protocolVersion\":\"2025-06-18\"")
+  }
+}
