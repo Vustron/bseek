@@ -1,0 +1,8 @@
+/// Reciprocal Rank Fusion ranking tests.
+namespace bseek.tests.rrf
+
+test "rrf boosts chunk appearing in both lexical and semantic rankings" {
+  // Chunk 42 ranks #2 in both lists; chunks 10 and 99 appear in only one list each.
+  let fused = bseek.search.rrf.fuse_rankings([10, 42, 77], [99, 42, 88])
+  assert fused[0] == 42
+}

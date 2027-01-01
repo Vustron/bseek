@@ -2,7 +2,7 @@
 namespace bseek.store.manifest
 
 /// Single indexed file fingerprint tracked for incremental change detection.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct FileFingerprint {
   pub path_hash: u64,
   pub size_bytes: u64,
@@ -17,7 +17,7 @@ pub struct WorkspaceManifest {
 }
 
 /// Delta summary comparing a previously saved manifest against a fresh Tier-0 arena.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct ManifestDiff {
   pub added: u32,
   pub modified: u32,
@@ -137,12 +137,12 @@ pub fn diff_manifests(prev: WorkspaceManifest, curr: WorkspaceManifest) -> Manif
 
   let deleted: u32 = 0
   for p in prev.entries {
-    let still_present = false
-    for c in curr.entries {
+    let still_present = for c in curr.entries {
       if c.path_hash == p.path_hash {
-        still_present = true
-        break
+        break true
       }
+    } else {
+      false
     }
     if !still_present {
       deleted = deleted + 1
@@ -232,7 +232,7 @@ pub fn load_manifest(root: str) -> Option<WorkspaceManifest> needs { std.sys.Fs 
     std.sys.Fs.read_into(path, mut buf)?
     true
   } catch {
-    _ => false,
+    std.sys.IoError { .. } => false,
   }
   if !ok {
     return .None
@@ -253,7 +253,7 @@ pub fn load_gitignore_rules(root: str) -> Vec<str> needs { std.sys.Fs } {
     std.sys.Fs.read_into(gi_path, mut buf)?
     true
   } catch {
-    _ => false,
+    std.sys.IoError { .. } => false,
   }
   if !ok {
     return rules
@@ -310,38 +310,4 @@ fn path_basename(path: str) -> str {
     }
   }
   path.clone()
-}
-
-test "manifest tracks added/modified/deleted files, round-trips binary, and matches gitignore rules" {
-  let a1 = bseek.store.arena.new_arena("/repo")
-  let _ = bseek.store.arena.push_node(mut a1, bseek.types.root_parent(), "main.blood", 1, false, 100, 1000)
-  let _ = bseek.store.arena.push_node(mut a1, bseek.types.root_parent(), "old.blood", 1, false, 50, 1000)
-
-  let m1 = from_arena(a1)
-  let raw = encode_manifest(m1)
-  match decode_manifest(raw.view_of()) {
-    .Some(restored) => {
-      assert restored.root_digest == m1.root_digest
-      let same_diff = diff_manifests(restored, m1)
-      assert !same_diff.is_dirty
-      assert same_diff.unchanged == 2
-    },
-    .None => assert false,
-  }
-
-  let a2 = bseek.store.arena.new_arena("/repo")
-  let _ = bseek.store.arena.push_node(mut a2, bseek.types.root_parent(), "main.blood", 1, false, 140, 2000)
-  let _ = bseek.store.arena.push_node(mut a2, bseek.types.root_parent(), "new.blood", 1, false, 80, 2000)
-  let m2 = from_arena(a2)
-  let delta = diff_manifests(m1, m2)
-  assert delta.is_dirty
-  assert delta.added == 1
-  assert delta.modified == 1
-  assert delta.deleted == 1
-
-  let rules: Vec<str> = ["*.patch", "bseek.exe", "dist/"]
-  assert is_ignored("bseek.exe", rules)
-  assert is_ignored("fix.patch", rules)
-  assert is_ignored("dist/out.bin", rules)
-  assert !is_ignored("src/main.blood", rules)
 }

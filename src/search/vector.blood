@@ -1,18 +1,18 @@
 /// Tier-2 Int8 quantized semantic vector index (`.bseek/vectors.i8`) and hybrid RRF retrieval.
 namespace bseek.search.vector
 
-/// Vector dimensionality (256 signed Int8 lanes = 64 packed u32 words = 256 bytes per chunk).
+/// Vector dimensionality (512 signed Int8 lanes = 128 packed u32 words = 512 bytes per chunk).
 pub fn vector_dims() -> u64 {
-  256
+  512
 }
 
-/// Number of packed `u32` words storing one 256-dim Int8 vector (4 offset-binary lanes per `u32`).
+/// Number of packed `u32` words storing one 512-dim Int8 vector (4 offset-binary lanes per `u32`).
 pub fn words_per_vec() -> u64 {
-  64
+  128
 }
 
 /// Contiguous Int8 vector slab mirrored on disk as `.bseek/vectors.i8`.
-/// Each chunk `cid` occupies `words[cid*64 .. (cid+1)*64]` plus a precomputed L2 squared norm.
+/// Each chunk `cid` occupies `words[cid*128 .. (cid+1)*128]` plus a precomputed L2 squared norm.
 pub struct VectorStore {
   pub chunk_count: u32,
   pub words: Vec<u32>,
@@ -42,17 +42,50 @@ pub fn isqrt(n: u64) -> u64 {
   x
 }
 
-/// Projects one normalized feature string into the 256-dim signed accumulator using dual 32-bit hashes.
-fn project_feature(mut acc: Vec<i64>, feat: str, weight: i64) {
+/// Overflow-safe 32-bit Murmur3-style avalanche mixer eliminating low-bit FNV correlations.
+fn hash_avalanche(feat: str) -> u64 {
+  let mask32: u64 = 4294967295
   let h = bseek.store.manifest.hash_str_64(feat)
-  let dim1 = (h & 255)
-  let sign1: i64 = if ((h >> 8) & 1) == 0 { weight } else { -weight }
-  acc[dim1] = acc[dim1] + sign1
+  let x = (h ^ (h >> 32)) & mask32
+  let x2 = ((x ^ (x >> 16)) * 2246822519) & mask32
+  let x3 = ((x2 ^ (x2 >> 13)) * 3266489917) & mask32
+  (x3 ^ (x3 >> 16)) & mask32
+}
 
-  // Second orthogonal projection reduces hash collision variance across code vocabularies.
-  let dim2 = ((h >> 16) & 255)
-  let sign2: i64 = if ((h >> 24) & 1) == 0 { weight } else { -weight }
-  acc[dim2] = acc[dim2] + sign2
+/// Projects one normalized feature string into a single 512-dim signed lane.
+fn project_feature(mut acc: Vec<i64>, feat: str, weight: i64) {
+  let x = hash_avalanche(feat)
+  let dim = x & 511
+  let sign: i64 = if ((x >> 11) & 1) == 0 { weight } else { -weight }
+  acc[dim] = acc[dim] + sign
+}
+
+/// Filters high-frequency language keywords and stop words that otherwise pollute semantic buckets.
+fn is_stop_token(tok: str) -> bool {
+  match tok {
+    "let" | "mut" | "pub" | "priv" | "fn" | "def" | "func" | "function" | "struct" | "enum" => true,
+    "class" | "interface" | "trait" | "impl" | "return" | "if" | "else" | "while" | "for" | "in" => true,
+    "match" | "break" | "continue" | "true" | "false" | "try" | "catch" | "needs" | "fails" | "provide" => true,
+    "assert" | "test" | "move" | "use" | "import" | "export" | "const" | "var" | "val" | "new" => true,
+    "self" | "str" | "bool" | "u8" | "u16" | "u32" | "u64" | "i32" | "i64" | "f32" => true,
+    "f64" | "vec" | "option" | "some" | "none" | "std" | "sys" | "len" | "push" | "clone" => true,
+    "byte" | "trim" | "out" | "idx" | "pos" | "cur" | "rec" | "res" | "buf" | "raw" => true,
+    "tmp" | "err" | "ok" | "src" | "bseek" | "the" | "and" | "with" | "from" | "into" => true,
+    "this" | "that" | "not" | "are" | "was" | "has" | "have" | "can" | "will" | "all" => true,
+    "one" | "two" | "per" | "its" | "via" | "when" | "only" | "also" | "then" | "than" => true,
+    "each" | "more" | "used" | "using" | "returns" => true,
+    _ => false,
+  }
+}
+
+fn count_seen(seen: Vec<str>, tok: str) -> u32 {
+  let n: u32 = 0
+  for s in seen {
+    if s == tok {
+      n = n + 1
+    }
+  }
+  n
 }
 
 /// Splits text into lowercase identifier sub-tokens (handling snake_case, camelCase, and punctuation).
@@ -107,56 +140,76 @@ fn ascii_lower_char(b: u8) -> str {
   ""
 }
 
-/// Projects token, subword 3-gram/4-gram, and bigram features into `acc`.
+/// Projects stop-word-filtered tokens, morphological prefix stems, 4/5-grams, and bigrams into `acc`.
 fn accumulate_text_features(mut acc: Vec<i64>, text: str, base_weight: i64) {
-  let toks = tokenize_semantic(text)
+  let raw_toks = tokenize_semantic(text)
+  let toks: Vec<str> = []
+  for t in raw_toks {
+    if toks.len() >= 180 {
+      break
+    }
+    if t.len() >= 3 && !is_stop_token(t) {
+      toks.push(t.clone())
+    }
+  }
+
+  let seen: Vec<str> = []
   let tcount = toks.len()
-  let max_toks: u64 = if tcount > 240 { 240 } else { tcount }
   let i: u64 = 0
 
-  while i < max_toks {
+  while i < tcount {
     let tok = toks[i]
-    let tlen = tok.len()
-    if tlen >= 2 {
-      project_feature(mut acc, "w:${tok}", base_weight * 3)
+    if count_seen(seen, tok) < 2 {
+      seen.push(tok.clone())
+      let tlen = tok.len()
+      project_feature(mut acc, "w:${tok}", base_weight * 5)
 
-      // Character 3-grams capture stems, prefixes, and typos (e.g. auth/authenticate, index/indexer)
-      if tlen >= 3 {
-        let g: u64 = 0
-        let gmax = tlen - 3
-        let gcap = if gmax > 10 { 10 } else { gmax }
-        while g <= gcap {
-          let tri = tok[g..(g + 3)].clone()
-          project_feature(mut acc, "3:${tri}", base_weight)
-          g = g + 1
-        }
+      // Prefix stems capture English & identifier morphology (quant -> quantized/quantization)
+      if tlen >= 4 {
+        let p4 = tok[0..4].clone()
+        project_feature(mut acc, "p4:${p4}", base_weight * 3)
+      }
+      if tlen >= 5 {
+        let p5 = tok[0..5].clone()
+        project_feature(mut acc, "p5:${p5}", base_weight * 4)
+      }
+      if tlen >= 6 {
+        let p6 = tok[0..6].clone()
+        project_feature(mut acc, "p6:${p6}", base_weight * 4)
       }
 
-      // Character 4-grams sharpen root matching for longer identifiers
       if tlen >= 4 {
         let g4: u64 = 0
         let g4max = tlen - 4
         let g4cap = if g4max > 8 { 8 } else { g4max }
         while g4 <= g4cap {
           let quad = tok[g4..(g4 + 4)].clone()
-          project_feature(mut acc, "4:${quad}", base_weight)
+          project_feature(mut acc, "4:${quad}", base_weight * 2)
           g4 = g4 + 1
         }
       }
 
-      // Adjacent token bigram captures conceptual phrases ("token budget", "file arena")
-      if i + 1 < max_toks {
-        let next = toks[i + 1]
-        if next.len() >= 2 {
-          project_feature(mut acc, "b:${tok}_${next}", base_weight * 2)
+      if tlen >= 5 {
+        let g5: u64 = 0
+        let g5max = tlen - 5
+        let g5cap = if g5max > 6 { 6 } else { g5max }
+        while g5 <= g5cap {
+          let pent = tok[g5..(g5 + 5)].clone()
+          project_feature(mut acc, "5:${pent}", base_weight * 2)
+          g5 = g5 + 1
         }
+      }
+
+      if i + 1 < tcount {
+        let next = toks[i + 1]
+        project_feature(mut acc, "b:${tok}_${next}", base_weight * 3)
       }
     }
     i = i + 1
   }
 }
 
-/// Computes a 256-dim signed Int8 embedding (values in `-127..+127`) for `(symbol, body)`.
+/// Computes a 512-dim signed Int8 embedding (values in `-127..+127`) for `(symbol, body)`.
 pub fn embed_signed_i8(symbol: str, body: str) -> Vec<i64> {
   let acc: Vec<i64> = []
   let d: u64 = 0
@@ -249,7 +302,7 @@ pub fn build_vector_store(
         std.sys.Fs.read_into(full, mut buf)?
         true
       } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
       }
       if ok {
         cached_text = std.text.from_utf8_lossy(buf.view_of())
@@ -350,7 +403,7 @@ pub fn load_vectors(root: str) -> Option<VectorStore> needs { std.sys.Fs } {
     std.sys.Fs.read_into(path, mut buf)?
     true
   } catch {
-    _ => false,
+    std.sys.IoError { .. } => false,
   }
   if !ok {
     return .None
@@ -387,7 +440,7 @@ fn score_chunk_i8(q_vec: Vec<i64>, q_norm_sq: u64, store: VectorStore, cid: u64)
   if dot <= 0 {
     return 0
   }
-  let denom = isqrt(q_norm_sq * d_norm_sq)
+  let denom = isqrt(q_norm_sq * (d_norm_sq + 80000))
   if denom == 0 {
     return 0
   }
@@ -442,7 +495,7 @@ pub fn query_semantic(
     let rec = spans.records[cid]
     if !use_mask || bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id) {
       let sc = score_chunk_i8(q_vec, q_norm_sq, vectors, cid)
-      if sc >= 80 {
+      if sc >= 50 {
         insert_top_k(mut top_ids, mut top_scores, cid.to_u32(), sc, max_keep)
       }
     }
@@ -625,42 +678,4 @@ fn truncate_hits(hits: Vec<bseek.types.SearchHit>, limit: u32) -> Vec<bseek.type
     })
   }
   out
-}
-
-test "int8 vectors encode, round-trip binary, retrieve morphological matches, and fuse via RRF" {
-  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
-    std.sys.Fs.make_dir_all("repo/src")?
-    std.sys.write_text(
-      "repo/src/auth.blood",
-      "namespace auth\n\npub fn authenticate_session(token: str) -> bool {\n  token.len() > 16\n}\n",
-    )?
-    std.sys.write_text(
-      "repo/src/disk.blood",
-      "namespace disk\n\npub fn rollup_directory_sizes() -> u64 {\n  4096\n}\n",
-    )?
-
-    let scanned = bseek.scanner.walk.scan_tree("repo")?
-    let spans = bseek.search.lexical.index_workspace_lexical("repo", scanned.arena)?
-    let vecs = build_vector_store("repo", scanned.arena, spans)
-    assert vecs.chunk_count.to_u64() == spans.records.len()
-
-    save_vectors("repo", vecs)?
-    let restored = match load_vectors("repo") {
-      .Some(v) => v,
-      .None => {
-        assert false
-        new_vector_store()
-      },
-    }
-
-    // Morphological/conceptual query ("authentication") misses exact FTS5 prefix but matches Int8 subwords
-    let sem_hits = query_semantic("authentication", scanned.arena, scanned.bitmaps, spans, restored, "blood", 5)
-    assert sem_hits.len() >= 1
-    assert sem_hits[0].rel_path == "src/auth.blood"
-
-    // Hybrid RRF query blends BM25 + Int8 semantic rankings
-    let hyb_hits = query_hybrid("authenticate session", "hybrid", scanned.arena, scanned.bitmaps, spans, .Some(restored), "blood", 5)?
-    assert hyb_hits.len() >= 1
-    assert hyb_hits[0].symbol == "authenticate_session"
-  }
 }

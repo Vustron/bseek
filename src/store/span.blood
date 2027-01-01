@@ -2,7 +2,7 @@ namespace bseek.store.span
 
 /// Compact binary ChunkSpan store (`.bseek/chunks.bin`) and zero-duplicate disk span reader.
 /// Fixed 24-byte record tying a 16-byte ChunkSpan to its packed symbol label.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct ChunkRecord {
   pub span: bseek.types.ChunkSpan,
   pub sym_offset: u32,
@@ -172,7 +172,7 @@ pub fn load_spans(root: str) -> Option<SpanStore> needs { std.sys.Fs } {
     std.sys.Fs.read_into(path, mut buf)?
     true
   } catch {
-    _ => false,
+    std.sys.IoError { .. } => false,
   }
   if !ok {
     return .None
@@ -213,7 +213,7 @@ pub fn fetch_spans_toon(
       std.sys.Fs.read_into(full, mut buf)?
       true
     } catch {
-      _ => false,
+      std.sys.IoError { .. } => false,
     }
     if !read_ok {
       out.push("# [unreadable on disk]\n")
@@ -257,39 +257,4 @@ fn prefix_line_numbers(body: str, start_line: u16, remaining_tokens: u32) -> str
     pos = if end < len { end + 1 } else { len }
   }
   out
-}
-
-test "span store round-trips binary encoding and fetches live disk slice in MemFs" {
-  provide { std.sys.MemFs } {
-    std.sys.Fs.make_dir_all("repo/src")?
-    let content = "namespace app\n\npub fn hello() -> u32 {\n  42\n}\n"
-    std.sys.write_text("repo/src/app.blood", content)?
-
-    let scanned = bseek.scanner.walk.scan_tree("repo")?
-    let fid: u32 = 0
-    let i: u64 = 0
-    while i < scanned.arena.nodes.len() {
-      if bseek.store.arena.node_name(scanned.arena, i.to_u32()) == "app.blood" {
-        fid = i.to_u32()
-      }
-      i = i + 1
-    }
-
-    let chunks = bseek.extract.chunker.chunk_text(fid, "app.blood", content, 60)
-    let store = new_span_store()
-    for ch in chunks {
-      let _ = push_chunk(mut store, ch.span, ch.kind_id, ch.symbol)
-    }
-
-    save_spans("repo", store)?
-    match load_spans("repo") {
-      .Some(restored) => {
-        assert restored.records.len() == chunks.len()
-        assert parse_chunk_handle("c0") == .Some(0)
-        let fetched = fetch_spans_toon("repo", scanned.arena, restored, [0], 400)
-        assert fetched.len() > 0
-      },
-      .None => assert false,
-    }
-  }
 }

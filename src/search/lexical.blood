@@ -2,7 +2,7 @@ namespace bseek.search.lexical
 
 /// Contentless FTS5 lexical indexing and BM25 search via Blood's `sql` + `sql.sqlite` (`bsqlite`).
 /// Row returned by BM25 FTS5 queries (negative bm25 score: closer to -inf is stronger match).
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 pub struct Bm25Row {
   pub chunk_id: i64,
   pub rank_score: f64,
@@ -125,7 +125,7 @@ pub fn index_workspace_lexical(
         std.sys.Fs.read_into(full, mut buf)?
         true
       } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
       }
 
       if ok {
@@ -163,7 +163,8 @@ pub fn query_lexical(
 
   let filter_buckets = parse_ext_buckets(ext_filter)
   let use_mask = filter_buckets.len() > 0
-  let mask_words = if use_mask {
+  let single_bucket = filter_buckets.len() == 1
+  let mask_words = if use_mask && !single_bucket {
     bseek.store.bitmap.union_buckets(bitmaps, filter_buckets)
   } else {
     []
@@ -190,8 +191,15 @@ pub fn query_lexical(
       continue
     }
     let rec = spans.records[cid.to_u64()]
-    if use_mask && !bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id) {
-      continue
+    if use_mask {
+      let matched = if single_bucket {
+        bseek.store.bitmap.has_bit(bitmaps, filter_buckets[0], rec.span.file_id)
+      } else {
+        bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id)
+      }
+      if !matched {
+        continue
+      }
     }
 
     let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
@@ -214,21 +222,4 @@ pub fn query_lexical(
     })
   }
   hits
-}
-
-test "contentless fts5 indexes workspace in memory and filters hits by file type bitmap" {
-  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
-    std.sys.Fs.make_dir_all("repo/src")?
-    std.sys.write_text("repo/README.md", "# Auth Guide\nSession token expiration rules.\n")?
-    std.sys.write_text("repo/src/jwt.blood", "namespace auth\n\npub fn verify_token(raw: str) -> bool {\n  raw.len() > 8\n}\n")?
-
-    let scanned = bseek.scanner.walk.scan_tree("repo")?
-    let spans = index_workspace_lexical("repo", scanned.arena)?
-    assert spans.records.len() >= 2
-
-    let hits = query_lexical("verify_token", scanned.arena, scanned.bitmaps, spans, "blood", 10)?
-    assert hits.len() == 1
-    assert hits[0].symbol == "verify_token"
-    assert hits[0].rel_path == "src/jwt.blood"
-  }
 }

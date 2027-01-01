@@ -2,7 +2,7 @@ Package {
   name: "bseek"
   entry: "bseek.main"
   caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Db, .Scheduler, .Random]
-  test_caps: [.Fs, .Env, .Stdio, .Clock, .Db, .Scheduler]
+  test_caps: [.Fs, .Env, .Stdio, .Clock, .Db, .Scheduler, .Random]
     deps: [
     Dep { name: "mcp", source: .Blood }
     Dep { name: "sql", source: .Blood, caps: [.Clock] }

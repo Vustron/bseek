@@ -1,0 +1,28 @@
+/// Tier-0 FileArena tree rollup, binary serialization, and TOON rendering tests.
+namespace bseek.tests.arena
+
+test "arena rolls up dir sizes, round-trips binary, and renders folded tree" {
+  let arena = bseek.store.arena.new_arena("/workspace")
+  let src_id = bseek.store.arena.push_node(mut arena, bseek.types.root_parent(), "src", 0, true, 0, 1700000000)
+  let auth_id = bseek.store.arena.push_node(mut arena, src_id, "auth", 0, true, 0, 1700000000)
+  let f1 = bseek.store.arena.push_node(mut arena, auth_id, "jwt.blood", 1, false, 4096, 1700000050)
+  let _f2 = bseek.store.arena.push_node(mut arena, src_id, "main.blood", 1, false, 2048, 1700000060)
+
+  bseek.store.arena.rollup_dir_sizes(mut arena)
+  assert arena.nodes[auth_id.to_u64()].size_bytes == 4096
+  assert arena.nodes[src_id.to_u64()].size_bytes == 6144
+  assert bseek.store.arena.relative_path(arena, f1) == "src/auth/jwt.blood"
+
+  let raw = bseek.store.arena.encode_arena(arena)
+  match bseek.store.arena.decode_arena(raw.view_of()) {
+    .Some(restored) => {
+      assert restored.nodes.len() == 4
+      assert restored.total_bytes == 6144
+      assert bseek.store.arena.relative_path(restored, f1) == "src/auth/jwt.blood"
+    },
+    .None => assert false,
+  }
+
+  let tree = bseek.store.arena.format_tree_toon(arena, 3, 10, 400)
+  assert bseek.store.toon.estimate_tokens(tree) <= 400
+}

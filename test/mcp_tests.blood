@@ -1,0 +1,120 @@
+/// MCP registry, JSON-RPC 2.0 framing, stdio server lifecycle, and session dedup tests.
+namespace bseek.tests.mcp
+
+test "exposes four progressive-disclosure mcp tools" {
+  let names = bseek.mcp.tools.tool_names()
+  assert names.len() == 4
+  assert names[0] == "bseek_tree"
+  assert names[1] == "bseek_query"
+}
+
+test "jsonrpc parses tool call request, arrays, numbers, and escapes strings" {
+  let line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c0\",\"c4\"],\"max_tokens\":800,\"force\":true}}}"
+  match bseek.mcp.jsonrpc.parse_request(line) {
+    .Some(req) => {
+      assert req.id_raw == "7"
+      assert !req.is_notification
+      assert req.method == "tools/call"
+      assert bseek.mcp.jsonrpc.get_str_field(req.params_raw, "name") == .Some("bseek_span")
+      let args = bseek.mcp.jsonrpc.get_raw_or(req.params_raw, "arguments", "{}")
+      let handles = bseek.mcp.jsonrpc.get_str_array_field(args, "handles")
+      assert handles.len() == 2
+      assert handles[0] == "c0"
+      assert handles[1] == "c4"
+      assert bseek.mcp.jsonrpc.get_u32_field(args, "max_tokens") == .Some(800)
+      assert bseek.mcp.jsonrpc.get_bool_field(args, "force")
+    },
+    .None => assert false,
+  }
+
+  let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+  match bseek.mcp.jsonrpc.parse_request(notif) {
+    .Some(req) => assert req.is_notification,
+    .None => assert false,
+  }
+
+  let escaped = bseek.mcp.jsonrpc.json_string("a\"b\nc\\d")
+  assert escaped == "\"a\\\"b\\nc\\\\d\""
+}
+
+test "mcp stdio server handles handshake, tools/list, tree, symbol, and session span dedup" {
+  provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    let src = "namespace auth\n\npub fn verify_token(x: str) -> bool {\n  x.len() > 4\n}\n\npub fn refresh_session() -> bool {\n  true\n}\n"
+    std.sys.write_text("repo/src/jwt.blood", src)?
+
+    let scanned = bseek.scanner.walk.scan_tree("repo")?
+    bseek.scanner.walk.save_tier0("repo", scanned)?
+    let fid: u32 = 0
+    let i: u64 = 0
+    while i < scanned.arena.nodes.len() {
+      if bseek.store.arena.node_name(scanned.arena, i.to_u32()) == "jwt.blood" {
+        fid = i.to_u32()
+      }
+      i = i + 1
+    }
+    let chunks = bseek.extract.chunker.chunk_text(fid, "jwt.blood", src, 60)
+    let span_store = bseek.store.span.new_span_store()
+    for ch in chunks {
+      let _ = bseek.store.span.push_chunk(mut span_store, ch.span, ch.kind_id, ch.symbol)
+    }
+    bseek.store.span.save_spans("repo", span_store)?
+
+    let reqs = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
+    reqs.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_tree\",\"arguments\":{\"depth\":2}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_symbol\",\"arguments\":{\"symbol\":\"verify\"}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c1\"]}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c1\"]}}}\n")
+
+    std.sys.Stdio.Capture.feed_text(reqs)
+    bseek.mcp.server.serve_stdio("repo")?
+    let out = std.sys.Stdio.Capture.stdout_text()?
+
+    assert bseek.mcp.server.contains_ascii_ci(out, "protocolVersion")
+    assert bseek.mcp.server.contains_ascii_ci(out, "bseek_symbol")
+    assert bseek.mcp.server.contains_ascii_ci(out, "jwt.blood")
+    assert bseek.mcp.server.contains_ascii_ci(out, "refresh_session")
+    assert bseek.mcp.server.contains_ascii_ci(out, "UNCHANGED_IN_CONTEXT")
+  }
+}
+
+test "mcp bseek_query marks previously fetched span handles as UNCHANGED" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    std.sys.write_text("repo/src/jwt.blood", "namespace auth\n\npub fn verify_token(raw: str) -> bool {\n  raw.len() > 8\n}\n")?
+
+    let scanned = bseek.scanner.walk.scan_tree("repo")?
+    let spans = bseek.search.lexical.index_workspace_lexical("repo", scanned.arena)?
+    let session = bseek.mcp.server.new_session("repo")
+
+    let vecs: Option<bseek.search.vector.VectorStore> = .Some(
+      bseek.search.vector.build_vector_store("repo", scanned.arena, spans),
+    )
+    let first = bseek.mcp.server.exec_bseek_query_in_db(
+      session,
+      "repo",
+      scanned.arena,
+      scanned.bitmaps,
+      spans,
+      vecs,
+      "{\"query\":\"verify_token\",\"mode\":\"hybrid\",\"ext\":\"blood\"}",
+    )?
+    assert !first.is_error
+    assert bseek.mcp.server.contains_ascii_ci(first.text, "verify_token")
+
+    bseek.mcp.server.mark_chunk_seen(mut session, 1)
+    let second = bseek.mcp.server.exec_bseek_query_in_db(
+      session,
+      "repo",
+      scanned.arena,
+      scanned.bitmaps,
+      spans,
+      vecs,
+      "{\"query\":\"verify_token\",\"mode\":\"hybrid\",\"ext\":\"blood\"}",
+    )?
+    assert !second.is_error
+    assert bseek.mcp.server.contains_ascii_ci(second.text, "[UNCHANGED]")
+  }
+}

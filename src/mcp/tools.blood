@@ -18,10 +18,3 @@ pub fn contentless_fts5_ddl() -> str {
 pub fn tool_names() -> Vec<str> {
   ["bseek_tree", "bseek_query", "bseek_span", "bseek_symbol"]
 }
-
-test "exposes four progressive-disclosure mcp tools" {
-  let names = tool_names()
-  assert names.len() == 4
-  assert names[0] == "bseek_tree"
-  assert names[1] == "bseek_query"
-}

@@ -60,7 +60,8 @@ pub fn detect_boundary(line: str) -> Option<(u16, str)> {
   .None
 }
 
-/// Splits UTF-8 file text into structural chunks (capped at `max_lines` lines per chunk).
+/// Splits UTF-8 file text into structural chunks (capped at `max_lines` lines per chunk),
+/// attaching leading `///` / `//` comments and `@` attributes to the declaration below them.
 pub fn chunk_text(
   file_id: u32,
   file_name: str,
@@ -79,6 +80,11 @@ pub fn chunk_text(
   let cur_kind: u16 = 0
   let cur_symbol: str = file_name.clone()
 
+  let has_pending_doc = false
+  let pending_doc_start_byte: u64 = 0
+  let pending_doc_start_line: u16 = 1
+  let pending_doc_lines: u16 = 0
+
   let pos: u64 = 0
   let line_num: u16 = 1
 
@@ -88,49 +94,93 @@ pub fn chunk_text(
     let line = text[pos..line_end].clone()
 
     let boundary = detect_boundary(line)
-    let should_split = match boundary {
-      .Some(_) => cur_line_count > 0,
-      .None => cur_line_count >= max_lines,
-    }
-
-    if should_split && pos > cur_start_byte {
-      out.push(ExtractedChunk {
-        span: bseek.types.ChunkSpan {
-          file_id: file_id,
-          start_byte: cur_start_byte.to_u32(),
-          end_byte: pos.to_u32(),
-          start_line: cur_start_line,
-          line_count: cur_line_count,
-        },
-        kind_id: cur_kind,
-        symbol: cur_symbol.clone(),
-        body: text[cur_start_byte..pos].clone(),
-      })
-      cur_start_byte = pos
-      cur_start_line = line_num
-      cur_line_count = 0
-      match boundary {
-        .Some(_) => {
-          cur_kind = 0
-          cur_symbol = file_name.clone()
-        },
-        .None => {
-          // Keep enclosing declaration identity on max_lines continuation splits.
+    match boundary {
+      .Some((k, sym)) => {
+        if has_pending_doc && pending_doc_start_byte == cur_start_byte {
+          // Entire current chunk so far is leading doc/attr trivia for this declaration.
+          cur_kind = k
+          cur_symbol = sym
+        } else if cur_line_count > 0 {
+          if has_pending_doc && pending_doc_start_byte > cur_start_byte && cur_line_count > pending_doc_lines {
+            out.push(ExtractedChunk {
+              span: bseek.types.ChunkSpan {
+                file_id: file_id,
+                start_byte: cur_start_byte.to_u32(),
+                end_byte: pending_doc_start_byte.to_u32(),
+                start_line: cur_start_line,
+                line_count: cur_line_count - pending_doc_lines,
+              },
+              kind_id: cur_kind,
+              symbol: cur_symbol.clone(),
+              body: text[cur_start_byte..pending_doc_start_byte].clone(),
+            })
+            cur_start_byte = pending_doc_start_byte
+            cur_start_line = pending_doc_start_line
+            cur_line_count = pending_doc_lines
+          } else {
+            out.push(ExtractedChunk {
+              span: bseek.types.ChunkSpan {
+                file_id: file_id,
+                start_byte: cur_start_byte.to_u32(),
+                end_byte: pos.to_u32(),
+                start_line: cur_start_line,
+                line_count: cur_line_count,
+              },
+              kind_id: cur_kind,
+              symbol: cur_symbol.clone(),
+              body: text[cur_start_byte..pos].clone(),
+            })
+            cur_start_byte = pos
+            cur_start_line = line_num
+            cur_line_count = 0
+          }
+          cur_kind = k
+          cur_symbol = sym
+        } else {
+          cur_kind = k
+          cur_symbol = sym
+        }
+        has_pending_doc = false
+        pending_doc_lines = 0
+      },
+      .None => {
+        if cur_line_count >= max_lines && pos > cur_start_byte {
+          out.push(ExtractedChunk {
+            span: bseek.types.ChunkSpan {
+              file_id: file_id,
+              start_byte: cur_start_byte.to_u32(),
+              end_byte: pos.to_u32(),
+              start_line: cur_start_line,
+              line_count: cur_line_count,
+            },
+            kind_id: cur_kind,
+            symbol: cur_symbol.clone(),
+            body: text[cur_start_byte..pos].clone(),
+          })
+          cur_start_byte = pos
+          cur_start_line = line_num
+          cur_line_count = 0
           if cur_kind != 0 && !cur_symbol.ends_with("+") {
             cur_symbol.push("+")
           }
-        },
-      }
-    }
+          has_pending_doc = false
+          pending_doc_lines = 0
+        }
 
-    if cur_line_count == 0 {
-      match boundary {
-        .Some((k, sym)) => {
-          cur_kind = k
-          cur_symbol = sym
-        },
-        .None => {},
-      }
+        if is_trivia_line(line) {
+          if !has_pending_doc {
+            has_pending_doc = true
+            pending_doc_start_byte = pos
+            pending_doc_start_line = line_num
+            pending_doc_lines = 1
+          } else {
+            pending_doc_lines = pending_doc_lines + 1
+          }
+        } else {
+          has_pending_doc = false
+          pending_doc_lines = 0
+        }
+      },
     }
 
     cur_line_count = cur_line_count + 1
@@ -156,6 +206,10 @@ pub fn chunk_text(
   out
 }
 
+fn is_trivia_line(line: str) -> bool {
+  let trimmed = line.trim()
+  trimmed.starts_with("///") || trimmed.starts_with("//") || trimmed.starts_with("@")
+}
 fn find_newline(text: str, from: u64) -> u64 {
   let len = text.len()
   let i: u64 = from
@@ -212,17 +266,4 @@ fn take_ident_prefix(s: str) -> str {
     return "anon"
   }
   s[0..i].clone()
-}
-
-test "chunker splits blood source on fn and struct boundaries with accurate byte spans" {
-  let sample = "namespace demo\n\npub struct Auth {\n  pub key: str,\n}\n\npub fn verify_token(x: str) -> bool {\n  x.len() > 0\n}\n"
-  let chunks = chunk_text(7, "auth.blood", sample, 60)
-
-  assert chunks.len() >= 2
-  assert chunks[0].span.file_id == 7
-  let last = chunks[chunks.len() - 1]
-  assert last.symbol == "verify_token"
-  assert last.kind_id == 1
-  let slice = sample[last.span.start_byte.to_u64()..last.span.end_byte.to_u64()].clone()
-  assert slice.starts_with("pub fn verify_token")
 }

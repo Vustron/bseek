@@ -143,30 +143,10 @@ pub fn load_bitmaps(root: str) -> Option<bseek.store.bitmap.ExtBitmaps> needs { 
     std.sys.Fs.read_into(bmp_path, mut buf)?
     true
   } catch {
-    _ => false,
+    std.sys.IoError { .. } => false,
   }
   if !ok {
     return .None
   }
   bseek.store.bitmap.decode_bitmaps(buf.view_of())
-}
-
-test "recursive scan indexes nested files, rolls up sizes, and persists meta.bin in MemFs" {
-  provide { std.sys.MemFs } {
-    std.sys.Fs.make_dir_all("repo/src/store")?
-    std.sys.write_text("repo/README.md", "# bseek\n")?
-    std.sys.write_text("repo/src/main.blood", "namespace bseek\n")?
-    std.sys.write_text("repo/src/store/arena.blood", "namespace bseek.store.arena\n")?
-
-    let scanned = scan_tree("repo")?
-    assert scanned.bitmaps.counts[1] == 2
-    assert scanned.bitmaps.counts[4] == 1
-    assert scanned.arena.total_bytes > 0
-
-    save_tier0("repo", scanned)?
-    match load_arena("repo") {
-      .Some(loaded) => assert loaded.nodes.len() == scanned.arena.nodes.len(),
-      .None => assert false,
-    }
-  }
 }

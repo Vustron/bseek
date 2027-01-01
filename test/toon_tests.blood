@@ -1,0 +1,29 @@
+/// TOON formatting, deduplication, and token budget enforcement tests.
+namespace bseek.tests.toon
+
+test "toon encoder deduplicates seen chunks and enforces token budget" {
+  let hits: Vec<bseek.types.SearchHit> = [
+    bseek.types.SearchHit {
+      chunk_id: 91,
+      rel_path: "src/jwt.blood",
+      start_line: 42,
+      end_line: 78,
+      kind: "fn",
+      symbol: "AuthService.verify_token",
+      score_millis: 940,
+    },
+    bseek.types.SearchHit {
+      chunk_id: 94,
+      rel_path: "src/jwt.blood",
+      start_line: 80,
+      end_line: 103,
+      kind: "fn",
+      symbol: "AuthService.refresh_session",
+      score_millis: 880,
+    },
+  ]
+  let seen: Vec<u32> = [91]
+
+  let payload = bseek.store.toon.format_hits_toon("/workspace", hits, seen, 400)
+  assert bseek.store.toon.estimate_tokens(payload) <= 400
+}

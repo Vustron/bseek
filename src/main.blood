@@ -51,11 +51,10 @@ pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.
       let scanned = bseek.scanner.walk.scan_tree(args.path)?
       let curr_manifest = bseek.store.manifest.from_arena(scanned.arena)
       let prev_manifest = bseek.store.manifest.load_manifest(args.path)
-      let vec_path = bseek.scanner.walk.join_path(
-        bseek.scanner.walk.join_path(args.path, ".bseek"),
-        "vectors.i8",
-      )
-      let has_vecs = std.sys.Fs.exists(vec_path) ?? false
+      let has_vecs = match bseek.search.vector.load_vectors(args.path) {
+        .Some(_) => true,
+        .None => false,
+      }
       let has_db = std.sys.Fs.exists(db_path) ?? false
 
       let delta = match prev_manifest {
@@ -186,19 +185,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
       0
     } catch {
       std.sys.IoError { .. } => 1,
-      _ => 2,
+      err => {
+        let _ = try {
+          std.sys.Stdio.write_err_bytes("bseek: sql error: ${err}\n")?
+          true
+        } catch {
+          std.sys.IoError { .. } => false,
+        }
+        2
+      },
     }
   } catch {
     u => cli.report(u),
   }
-}
-
-test "cli parses query mode with ext filter, hybrid kind, and positional terms" {
-  let parsed: CliArgs = cli.parse(["-m", "q", "-p", "/repo", "-e", "blood,md", "-k", "sem", "-t", "500", "verify_token"])?
-  assert parsed.mode == "q"
-  assert parsed.ext == "blood,md"
-  assert parsed.kind == "sem"
-  assert parsed.max_tokens == 500
-  assert parsed.terms.len() == 1
-  assert parsed.terms[0] == "verify_token"
 }

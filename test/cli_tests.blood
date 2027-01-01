@@ -1,0 +1,12 @@
+/// CLI argument parsing tests for bseek.
+namespace bseek
+
+test "cli parses query mode with ext filter, hybrid kind, and positional terms" {
+  let parsed: CliArgs = cli.parse(["-m", "q", "-p", "/repo", "-e", "blood,md", "-k", "sem", "-t", "500", "verify_token"])?
+  assert parsed.mode == "q"
+  assert parsed.ext == "blood,md"
+  assert parsed.kind == "sem"
+  assert parsed.max_tokens == 500
+  assert parsed.terms.len() == 1
+  assert parsed.terms[0] == "verify_token"
+}

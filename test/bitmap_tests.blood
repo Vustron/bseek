@@ -1,0 +1,30 @@
+/// Extension-bucket bitmap indexing, union masking, and binary round-trip tests.
+namespace bseek.tests.bitmap
+
+test "bitmaps set, union, and round-trip binary encoding" {
+  let bm = bseek.store.bitmap.new_bitmaps(0)
+  bseek.store.bitmap.set_bit(mut bm, 1, 0)
+  bseek.store.bitmap.set_bit(mut bm, 1, 65)
+  bseek.store.bitmap.set_bit(mut bm, 4, 130)
+
+  assert bseek.store.bitmap.has_bit(bm, 1, 65)
+  assert !bseek.store.bitmap.has_bit(bm, 4, 65)
+  assert bm.counts[1] == 2
+  assert bm.counts[4] == 1
+
+  let combined = bseek.store.bitmap.union_buckets(bm, [1, 4])
+  assert bseek.store.bitmap.mask_contains(combined, 0)
+  assert bseek.store.bitmap.mask_contains(combined, 65)
+  assert bseek.store.bitmap.mask_contains(combined, 130)
+  assert !bseek.store.bitmap.mask_contains(combined, 12)
+
+  let encoded = bseek.store.bitmap.encode_bitmaps(bm)
+  let decoded = bseek.store.bitmap.decode_bitmaps(encoded.view_of())
+  match decoded {
+    .Some(restored) => {
+      assert restored.counts[1] == 2
+      assert bseek.store.bitmap.has_bit(restored, 4, 130)
+    },
+    .None => assert false,
+  }
+}

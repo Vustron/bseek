@@ -165,31 +165,3 @@ pub fn decode_bitmaps(raw: [u8]) -> Option<ExtBitmaps> {
     counts: counts,
   })
 }
-
-test "bitmaps set, union, and round-trip binary encoding" {
-  let bm = new_bitmaps(0)
-  set_bit(mut bm, 1, 0)
-  set_bit(mut bm, 1, 65)
-  set_bit(mut bm, 4, 130)
-
-  assert has_bit(bm, 1, 65)
-  assert !has_bit(bm, 4, 65)
-  assert bm.counts[1] == 2
-  assert bm.counts[4] == 1
-
-  let combined = union_buckets(bm, [1, 4])
-  assert mask_contains(combined, 0)
-  assert mask_contains(combined, 65)
-  assert mask_contains(combined, 130)
-  assert !mask_contains(combined, 12)
-
-  let encoded = encode_bitmaps(bm)
-  let decoded = decode_bitmaps(encoded.view_of())
-  match decoded {
-    .Some(restored) => {
-      assert restored.counts[1] == 2
-      assert has_bit(restored, 4, 130)
-    },
-    .None => assert false,
-  }
-}

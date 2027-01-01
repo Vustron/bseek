@@ -1,0 +1,37 @@
+/// ChunkSpan binary store and live byte-offset disk slice reader tests.
+namespace bseek.tests.span
+
+test "span store round-trips binary encoding and fetches live disk slice in MemFs" {
+  provide { std.sys.MemFs } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    let content = "namespace app\n\npub fn hello() -> u32 {\n  42\n}\n"
+    std.sys.write_text("repo/src/app.blood", content)?
+
+    let scanned = bseek.scanner.walk.scan_tree("repo")?
+    let fid: u32 = 0
+    let i: u64 = 0
+    while i < scanned.arena.nodes.len() {
+      if bseek.store.arena.node_name(scanned.arena, i.to_u32()) == "app.blood" {
+        fid = i.to_u32()
+      }
+      i = i + 1
+    }
+
+    let chunks = bseek.extract.chunker.chunk_text(fid, "app.blood", content, 60)
+    let store = bseek.store.span.new_span_store()
+    for ch in chunks {
+      let _ = bseek.store.span.push_chunk(mut store, ch.span, ch.kind_id, ch.symbol)
+    }
+
+    bseek.store.span.save_spans("repo", store)?
+    match bseek.store.span.load_spans("repo") {
+      .Some(restored) => {
+        assert restored.records.len() == chunks.len()
+        assert bseek.store.span.parse_chunk_handle("c0") == .Some(0)
+        let fetched = bseek.store.span.fetch_spans_toon("repo", scanned.arena, restored, [0], 400)
+        assert fetched.len() > 0
+      },
+      .None => assert false,
+    }
+  }
+}

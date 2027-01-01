@@ -1,0 +1,19 @@
+/// Contentless FTS5 lexical indexing and bitmap-filtered BM25 query tests.
+namespace bseek.tests.lexical
+
+test "contentless fts5 indexes workspace in memory and filters hits by file type bitmap" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    std.sys.write_text("repo/README.md", "# Auth Guide\nSession token expiration rules.\n")?
+    std.sys.write_text("repo/src/jwt.blood", "namespace auth\n\npub fn verify_token(raw: str) -> bool {\n  raw.len() > 8\n}\n")?
+
+    let scanned = bseek.scanner.walk.scan_tree("repo")?
+    let spans = bseek.search.lexical.index_workspace_lexical("repo", scanned.arena)?
+    assert spans.records.len() >= 2
+
+    let hits = bseek.search.lexical.query_lexical("verify_token", scanned.arena, scanned.bitmaps, spans, "blood", 10)?
+    assert hits.len() == 1
+    assert hits[0].symbol == "verify_token"
+    assert hits[0].rel_path == "src/jwt.blood"
+  }
+}

@@ -61,9 +61,3 @@ fn upsert_score(mut ids: Vec<u32>, mut scores: Vec<u32>, target_id: u32, delta: 
   ids.push(target_id)
   scores.push(delta)
 }
-
-test "rrf boosts chunk appearing in both lexical and semantic rankings" {
-  // Chunk 42 ranks #2 in both lists; chunks 10 and 99 appear in only one list each.
-  let fused = fuse_rankings([10, 42, 77], [99, 42, 88])
-  assert fused[0] == 42
-}

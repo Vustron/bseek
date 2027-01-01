@@ -1,0 +1,40 @@
+/// Tier-2 512-dim Int8 semantic vector and hybrid RRF retrieval tests.
+namespace bseek.tests.vector
+
+test "int8 vectors encode, round-trip binary, retrieve morphological matches, and fuse via RRF" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    std.sys.write_text(
+      "repo/src/auth.blood",
+      "namespace auth\n\npub fn authenticate_session(token: str) -> bool {\n  token.len() > 16\n}\n",
+    )?
+    std.sys.write_text(
+      "repo/src/disk.blood",
+      "namespace disk\n\npub fn rollup_directory_sizes() -> u64 {\n  4096\n}\n",
+    )?
+
+    let scanned = bseek.scanner.walk.scan_tree("repo")?
+    let spans = bseek.search.lexical.index_workspace_lexical("repo", scanned.arena)?
+    let vecs = bseek.search.vector.build_vector_store("repo", scanned.arena, spans)
+    assert vecs.chunk_count.to_u64() == spans.records.len()
+
+    bseek.search.vector.save_vectors("repo", vecs)?
+    let restored = match bseek.search.vector.load_vectors("repo") {
+      .Some(v) => v,
+      .None => {
+        assert false
+        bseek.search.vector.new_vector_store()
+      },
+    }
+
+    // Morphological/conceptual query ("authentication") misses exact FTS5 prefix but matches Int8 subwords
+    let sem_hits = bseek.search.vector.query_semantic("authentication", scanned.arena, scanned.bitmaps, spans, restored, "blood", 5)
+    assert sem_hits.len() >= 1
+    assert sem_hits[0].rel_path == "src/auth.blood"
+
+    // Hybrid RRF query blends BM25 + Int8 semantic rankings
+    let hyb_hits = bseek.search.vector.query_hybrid("authenticate session", "hybrid", scanned.arena, scanned.bitmaps, spans, .Some(restored), "blood", 5)?
+    assert hyb_hits.len() >= 1
+    assert hyb_hits[0].symbol == "authenticate_session"
+  }
+}

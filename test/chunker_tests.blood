@@ -1,0 +1,28 @@
+/// Structural chunker tests for declaration splitting and doc-comment attachment.
+namespace bseek.tests.chunker
+
+test "chunker splits blood source on fn and struct boundaries with accurate byte spans" {
+  let sample = "namespace demo\n\npub struct Auth {\n  pub key: str,\n}\n\npub fn verify_token(x: str) -> bool {\n  x.len() > 0\n}\n"
+  let chunks = bseek.extract.chunker.chunk_text(7, "auth.blood", sample, 60)
+
+  assert chunks.len() >= 2
+  assert chunks[0].span.file_id == 7
+  let last = chunks[chunks.len() - 1]
+  assert last.symbol == "verify_token"
+  assert last.kind_id == 1
+  let slice = sample[last.span.start_byte.to_u64()..last.span.end_byte.to_u64()].clone()
+  assert slice.starts_with("pub fn verify_token")
+}
+
+test "chunker attaches leading doc comments and attributes to following declarations" {
+  let sample = "/// File header doc.\nnamespace demo\n\n/// Quantizes signed vectors.\npub fn quantize_vec() -> u32 {\n  1\n}\n"
+  let chunks = bseek.extract.chunker.chunk_text(3, "demo.blood", sample, 60)
+
+  assert chunks.len() == 2
+  assert chunks[0].symbol == "demo"
+  assert chunks[0].kind_id == 3
+  assert chunks[0].body.starts_with("/// File header doc.")
+  assert chunks[1].symbol == "quantize_vec"
+  assert chunks[1].kind_id == 1
+  assert chunks[1].body.starts_with("/// Quantizes signed vectors.")
+}

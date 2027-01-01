@@ -441,32 +441,3 @@ pub fn parse_request(line: str) -> Option<RpcRequest> {
     params_raw: params_raw,
   })
 }
-
-test "jsonrpc parses tool call request, arrays, numbers, and escapes strings" {
-  let line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bseek_span\",\"arguments\":{\"handles\":[\"c0\",\"c4\"],\"max_tokens\":800,\"force\":true}}}"
-  match parse_request(line) {
-    .Some(req) => {
-      assert req.id_raw == "7"
-      assert !req.is_notification
-      assert req.method == "tools/call"
-      assert get_str_field(req.params_raw, "name") == .Some("bseek_span")
-      let args = get_raw_or(req.params_raw, "arguments", "{}")
-      let handles = get_str_array_field(args, "handles")
-      assert handles.len() == 2
-      assert handles[0] == "c0"
-      assert handles[1] == "c4"
-      assert get_u32_field(args, "max_tokens") == .Some(800)
-      assert get_bool_field(args, "force")
-    },
-    .None => assert false,
-  }
-
-  let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
-  match parse_request(notif) {
-    .Some(req) => assert req.is_notification,
-    .None => assert false,
-  }
-
-  let escaped = json_string("a\"b\nc\\d")
-  assert escaped == "\"a\\\"b\\nc\\\\d\""
-}
