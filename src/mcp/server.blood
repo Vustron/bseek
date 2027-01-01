@@ -51,7 +51,7 @@ pub fn initialize_result_json() -> str {
 /// Returns the concise MCP `tools/list` JSON schema for bseek's 4 progressive-disclosure tools.
 pub fn tools_list_result_json() -> str {
   let t1 = "{\"name\":\"bseek_tree\",\"description\":\"WizTree-style size-sorted folded directory tree in TOON format.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional root directory (defaults to server workspace)\"},\"depth\":{\"type\":\"integer\",\"description\":\"Max directory depth (default 3)\"},\"top\":{\"type\":\"integer\",\"description\":\"Max entries per directory (default 12)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"},\"rescan\":{\"type\":\"boolean\",\"description\":\"Force Tier-0 rescan before rendering\"}}}}"
-  let t2 = "{\"name\":\"bseek_query\",\"description\":\"BM25 lexical search over zero-duplicate FTS5 with extension bitmap pre-filtering. Returns compact TOON rows with chunk handles (c0, c4) and [UNCHANGED] dedup markers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search keywords or identifier names\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"ext\":{\"type\":\"string\",\"description\":\"Comma-separated extension/type filter (e.g. blood,md,rs)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max hits (default 15)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"query\"]}}"
+  let t2 = "{\"name\":\"bseek_query\",\"description\":\"Hybrid RRF search fusing BM25 contentless FTS5 + Int8 quantized semantic vectors with extension bitmap pre-filtering and automatic dirty-file sync. Returns TOON rows with chunk handles (c0, c4) and [UNCHANGED] markers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search keywords, identifiers, or conceptual intent\"},\"mode\":{\"type\":\"string\",\"description\":\"Search mode: hybrid (default) | lex | sem\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"ext\":{\"type\":\"string\",\"description\":\"Comma-separated extension/type filter (e.g. blood,md,rs)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max hits (default 15)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"query\"]}}"
   let t3 = "{\"name\":\"bseek_span\",\"description\":\"Zero-copy disk reader fetching exact line-numbered source slices for chunk handles from bseek_query or bseek_symbol. Deduplicates repeated handles per session unless force=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Chunk handles such as ['c0','c4']\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 1200)\"},\"force\":{\"type\":\"boolean\",\"description\":\"Bypass session [UNCHANGED_IN_CONTEXT] dedup\"}},\"required\":[\"handles\"]}}"
   let t4 = "{\"name\":\"bseek_symbol\",\"description\":\"Fast AST/declaration symbol outline and same-file neighborhood lookup directly from .bseek/chunks.bin without reading full bodies.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"Symbol name or case-insensitive substring\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace root\"},\"ext\":{\"type\":\"string\",\"description\":\"Optional extension filter (e.g. blood,md)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Token budget cap (default 650)\"}},\"required\":[\"symbol\"]}}"
   "{\"tools\":[${t1},${t2},${t3},${t4}]}"
@@ -304,28 +304,68 @@ pub fn exec_bseek_query_in_db(
   arena: bseek.store.arena.FileArena,
   bitmaps: bseek.store.bitmap.ExtBitmaps,
   spans: bseek.store.span.SpanStore,
+  vectors: Option<bseek.search.vector.VectorStore>,
   args_json: str,
 ) -> ToolOutput needs { sql.Db } {
   let query_text = bseek.mcp.jsonrpc.get_str_or(args_json, "query", "")
   if query_text.trim().len() == 0 {
     return ToolOutput { text: "error: missing required 'query' parameter", is_error: true }
   }
+  let mode = bseek.mcp.jsonrpc.get_str_or(args_json, "mode", "hybrid")
   let ext_filter = bseek.mcp.jsonrpc.get_str_or(args_json, "ext", "")
   let limit = bseek.mcp.jsonrpc.get_u32_or(args_json, "limit", 15)
   let max_tokens = bseek.mcp.jsonrpc.get_u32_or(args_json, "max_tokens", 650)
 
   try {
-    let hits = bseek.search.lexical.query_lexical(query_text, arena, bitmaps, spans, ext_filter, limit)?
+    let hits = bseek.search.vector.query_hybrid(query_text, mode, arena, bitmaps, spans, vectors, ext_filter, limit)?
     let toon = bseek.store.toon.format_hits_toon(root, hits, session.seen_chunks, max_tokens)
     ToolOutput { text: toon, is_error: false }
   } catch {
-    _ => ToolOutput { text: "error: lexical query failed for '${query_text}'", is_error: true },
+    _ => ToolOutput { text: "error: hybrid query failed for '${query_text}'", is_error: true },
   }
 }
 
-/// Executes `bseek_query` against disk `.bseek/lexical.sqlite`, auto-indexing on first run if absent.
-pub fn exec_bseek_query(
+/// Runs a cached hybrid query from `.bseek/` if all persisted artifacts exist, or returns `.None`.
+fn try_cached_query(
   session: McpSession,
+  root: str,
+  db_path: str,
+  args_json: str,
+) -> Option<ToolOutput> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+  let db_exists = std.sys.Fs.exists(db_path) ?? false
+  if !db_exists {
+    return .None
+  }
+  let arena = match bseek.scanner.walk.load_arena(root) {
+    .Some(a) => a,
+    .None => return .None,
+  }
+  let spans = match bseek.store.span.load_spans(root) {
+    .Some(s) => s,
+    .None => return .None,
+  }
+  let vecs = match bseek.search.vector.load_vectors(root) {
+    .Some(v) => v,
+    .None => return .None,
+  }
+  let bitmaps = match bseek.scanner.walk.load_bitmaps(root) {
+    .Some(b) => b,
+    .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
+  }
+
+  let out = try {
+    provide { sql.sqlite.Open(db_path, .{}) } {
+      exec_bseek_query_in_db(session, root, arena, bitmaps, spans, .Some(vecs), args_json)
+    }
+  } catch {
+    _ => ToolOutput { text: "error: failed to open lexical index '${db_path}'", is_error: true },
+  }
+  .Some(out)
+}
+
+/// Executes `bseek_query` against `.bseek/`, automatically refreshing stale indexes when workspace files change.
+pub fn exec_bseek_query(
+  mut session: McpSession,
   args_json: str,
 ) -> ToolOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
   let root = bseek.mcp.jsonrpc.get_str_or(args_json, "path", session.root_path.clone())
@@ -334,46 +374,37 @@ pub fn exec_bseek_query(
     "lexical.sqlite",
   )
 
-  let loaded_arena = bseek.scanner.walk.load_arena(root)
-  let loaded_spans = bseek.store.span.load_spans(root)
-  let db_exists = std.sys.Fs.exists(db_path) ?? false
-
-  match loaded_arena {
-    .Some(arena) => {
-      match loaded_spans {
-        .Some(spans) => {
-          if db_exists {
-            let bitmaps = match bseek.scanner.walk.load_bitmaps(root) {
-              .Some(b) => b,
-              .None => bseek.store.bitmap.new_bitmaps(arena.nodes.len().to_u32()),
-            }
-            let out = try {
-              provide { sql.sqlite.Open(db_path, .{}) } {
-                exec_bseek_query_in_db(session, root, arena, bitmaps, spans, args_json)
-              }
-            } catch {
-              _ => ToolOutput { text: "error: failed to open lexical index '${db_path}'", is_error: true },
-            }
-            return out
-          }
-        },
-        .None => {},
-      }
-    },
-    .None => {},
-  }
-
-  // Auto-index workspace on first query so agents get results without a manual scan step.
   try {
     let scanned = bseek.scanner.walk.scan_tree(root)?
+    let curr_manifest = bseek.store.manifest.from_arena(scanned.arena)
+    let is_fresh = match bseek.store.manifest.load_manifest(root) {
+      .Some(prev) => {
+        let delta = bseek.store.manifest.diff_manifests(prev, curr_manifest)
+        !delta.is_dirty
+      },
+      .None => false,
+    }
+
+    if is_fresh {
+      match try_cached_query(session, root, db_path, args_json) {
+        .Some(cached_out) => return cached_out,
+        .None => {},
+      }
+    }
+
+    // Workspace is new or dirty: rebuild Tier-0, contentless FTS5, Int8 vectors, and manifest.
+    session.seen_chunks = []
     bseek.scanner.walk.save_tier0(root, scanned)?
     let out = provide { sql.sqlite.Open(db_path, .{}) } {
       let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
-      exec_bseek_query_in_db(session, root, scanned.arena, scanned.bitmaps, spans, args_json)
+      let vecs = bseek.search.vector.build_vector_store(root, scanned.arena, spans)
+      bseek.search.vector.save_vectors(root, vecs)?
+      bseek.store.manifest.save_manifest(root, curr_manifest)?
+      exec_bseek_query_in_db(session, root, scanned.arena, scanned.bitmaps, spans, .Some(vecs), args_json)
     }
     out
   } catch {
-    _ => ToolOutput { text: "error: failed to auto-index '${root}' for bseek_query", is_error: true },
+    _ => ToolOutput { text: "error: failed to sync index for '${root}' during bseek_query", is_error: true },
   }
 }
 
@@ -421,7 +452,7 @@ pub fn handle_line(
 
     let res = match tool_name {
       "bseek_tree" => exec_bseek_tree(mut session, args_json),
-      "bseek_query" => exec_bseek_query(session, args_json),
+      "bseek_query" => exec_bseek_query(mut session, args_json),
       "bseek_span" => exec_bseek_span(mut session, args_json),
       "bseek_symbol" => exec_bseek_symbol(session, args_json),
       _ => ToolOutput { text: "error: unknown tool '${tool_name}'", is_error: true },
@@ -551,13 +582,17 @@ test "mcp bseek_query marks previously fetched span handles as UNCHANGED" {
     let spans = bseek.search.lexical.index_workspace_lexical("repo", scanned.arena)?
     let session = new_session("repo")
 
+    let vecs: Option<bseek.search.vector.VectorStore> = .Some(
+      bseek.search.vector.build_vector_store("repo", scanned.arena, spans),
+    )
     let first = exec_bseek_query_in_db(
       session,
       "repo",
       scanned.arena,
       scanned.bitmaps,
       spans,
-      "{\"query\":\"verify_token\",\"ext\":\"blood\"}",
+      vecs,
+      "{\"query\":\"verify_token\",\"mode\":\"hybrid\",\"ext\":\"blood\"}",
     )
     assert !first.is_error
     assert contains_ascii_ci(first.text, "verify_token")
@@ -569,7 +604,8 @@ test "mcp bseek_query marks previously fetched span handles as UNCHANGED" {
       scanned.arena,
       scanned.bitmaps,
       spans,
-      "{\"query\":\"verify_token\",\"ext\":\"blood\"}",
+      vecs,
+      "{\"query\":\"verify_token\",\"mode\":\"hybrid\",\"ext\":\"blood\"}",
     )
     assert !second.is_error
     assert contains_ascii_ci(second.text, "[UNCHANGED]")

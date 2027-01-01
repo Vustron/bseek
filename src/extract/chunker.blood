@@ -109,8 +109,18 @@ pub fn chunk_text(
       cur_start_byte = pos
       cur_start_line = line_num
       cur_line_count = 0
-      cur_kind = 0
-      cur_symbol = file_name.clone()
+      match boundary {
+        .Some(_) => {
+          cur_kind = 0
+          cur_symbol = file_name.clone()
+        },
+        .None => {
+          // Keep enclosing declaration identity on max_lines continuation splits.
+          if cur_kind != 0 && !cur_symbol.ends_with("+") {
+            cur_symbol.push("+")
+          }
+        },
+      }
     }
 
     if cur_line_count == 0 {

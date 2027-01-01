@@ -99,6 +99,7 @@ pub fn index_workspace_lexical(
 ) -> bseek.store.span.SpanStore needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
   reset_schema()?
   let store = bseek.store.span.new_span_store()
+  let ignore_rules = bseek.store.manifest.load_gitignore_rules(root)
 
   let idx: u64 = 0
   while idx < arena.nodes.len() {
@@ -112,6 +113,10 @@ pub fn index_workspace_lexical(
     if eligible {
       let file_id = idx.to_u32()
       let rel = bseek.store.arena.relative_path(arena, file_id)
+      if bseek.store.manifest.is_ignored(rel, ignore_rules) {
+        idx = idx + 1
+        continue
+      }
       let full = bseek.scanner.walk.join_path(root, rel)
       let name = bseek.store.arena.node_name(arena, file_id)
 

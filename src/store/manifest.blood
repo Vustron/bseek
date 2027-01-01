@@ -1,0 +1,347 @@
+/// Incremental workspace fingerprint manifest (`.bseek/manifest.bin`) and `.gitignore` filter.
+namespace bseek.store.manifest
+
+/// Single indexed file fingerprint tracked for incremental change detection.
+@derive(Eq, Show)
+pub struct FileFingerprint {
+  pub path_hash: u64,
+  pub size_bytes: u64,
+  pub mtime_unix: i64,
+  pub ext_id: u16,
+}
+
+/// Persisted snapshot of all non-directory files in a scanned workspace.
+pub struct WorkspaceManifest {
+  pub root_digest: u64,
+  pub entries: Vec<FileFingerprint>,
+}
+
+/// Delta summary comparing a previously saved manifest against a fresh Tier-0 arena.
+@derive(Eq, Show)
+pub struct ManifestDiff {
+  pub added: u32,
+  pub modified: u32,
+  pub deleted: u32,
+  pub unchanged: u32,
+  pub is_dirty: bool,
+}
+
+/// Creates an empty manifest.
+pub fn new_manifest() -> WorkspaceManifest {
+  WorkspaceManifest {
+    root_digest: 0,
+    entries: [],
+  }
+}
+
+/// Overflow-safe 64-bit hash built from two 32-bit FNV-1a lanes (never traps on overflow).
+pub fn hash_str_64(s: str) -> u64 {
+  let mask32: u64 = 4294967295
+  let lo: u64 = 2166136261
+  let hi: u64 = 3735928559
+  let len = s.len()
+  let i: u64 = 0
+
+  while i < len {
+    let b = s.byte(i).to_u64()
+    lo = ((lo ^ b) * 16777619) & mask32
+    hi = ((hi ^ (b + 17)) * 2246822519) & mask32
+    i = i + 1
+  }
+  (hi << 32) | lo
+}
+
+/// Mixes a `u64` integer into an existing 64-bit digest without overflow risk.
+pub fn mix_u64(acc: u64, val: u64) -> u64 {
+  let mask32: u64 = 4294967295
+  let lo = acc & mask32
+  let hi = (acc >> 32) & mask32
+  let v_lo = val & mask32
+  let v_hi = (val >> 32) & mask32
+
+  let nlo = (((lo ^ v_lo) * 16777619) + 1013904223) & mask32
+  let nhi = (((hi ^ v_hi) * 2246822519) + 1664525) & mask32
+  (nhi << 32) | nlo
+}
+
+/// Builds a `WorkspaceManifest` from a Tier-0 `FileArena` (order-independent root digest via XOR+sum).
+pub fn from_arena(arena: bseek.store.arena.FileArena) -> WorkspaceManifest {
+  let entries: Vec<FileFingerprint> = []
+  let xor_acc: u64 = 0
+  let sum_acc: u64 = 0
+  let mask32: u64 = 4294967295
+
+  let idx: u64 = 0
+  while idx < arena.nodes.len() {
+    let node = arena.nodes[idx]
+    if !bseek.store.arena.is_dir_node(node) {
+      let rel = bseek.store.arena.relative_path(arena, idx.to_u32())
+      let ph = hash_str_64(rel)
+      let fp = FileFingerprint {
+        path_hash: ph,
+        size_bytes: node.size_bytes,
+        mtime_unix: node.mtime_unix,
+        ext_id: node.ext_id,
+      }
+      let sig = mix_u64(mix_u64(ph, node.size_bytes), node.mtime_unix.to_u64())
+      xor_acc = xor_acc ^ sig
+      sum_acc = (sum_acc + (sig & mask32)) & mask32
+      entries.push(fp)
+    }
+    idx = idx + 1
+  }
+
+  let root_digest = mix_u64(xor_acc, (entries.len() << 32) | sum_acc)
+  WorkspaceManifest {
+    root_digest: root_digest,
+    entries: entries,
+  }
+}
+
+/// Computes added, modified, deleted, and unchanged file counts between `prev` and `curr`.
+pub fn diff_manifests(prev: WorkspaceManifest, curr: WorkspaceManifest) -> ManifestDiff {
+  if prev.root_digest == curr.root_digest && prev.entries.len() == curr.entries.len() {
+    return ManifestDiff {
+      added: 0,
+      modified: 0,
+      deleted: 0,
+      unchanged: curr.entries.len().to_u32(),
+      is_dirty: false,
+    }
+  }
+
+  let added: u32 = 0
+  let modified: u32 = 0
+  let unchanged: u32 = 0
+
+  for c in curr.entries {
+    let found = false
+    let same = false
+    for p in prev.entries {
+      if p.path_hash == c.path_hash {
+        found = true
+        if p.size_bytes == c.size_bytes && p.mtime_unix == c.mtime_unix {
+          same = true
+        }
+        break
+      }
+    }
+    if !found {
+      added = added + 1
+    } else if same {
+      unchanged = unchanged + 1
+    } else {
+      modified = modified + 1
+    }
+  }
+
+  let deleted: u32 = 0
+  for p in prev.entries {
+    let still_present = false
+    for c in curr.entries {
+      if c.path_hash == p.path_hash {
+        still_present = true
+        break
+      }
+    }
+    if !still_present {
+      deleted = deleted + 1
+    }
+  }
+
+  ManifestDiff {
+    added: added,
+    modified: modified,
+    deleted: deleted,
+    unchanged: unchanged,
+    is_dirty: (added > 0) || (modified > 0) || (deleted > 0),
+  }
+}
+
+/// Encodes `WorkspaceManifest` into `.bseek/manifest.bin` (magic "BSM1", 28 bytes/entry).
+pub fn encode_manifest(m: WorkspaceManifest) -> std.bytes.Bytes {
+  let cap = 20 + (m.entries.len() * 28)
+  let buf = std.bytes.Bytes.with_capacity(cap)
+  buf.push_bytes(b"BSM1")
+  buf.push_u32_le(1)
+  buf.push_u64_le(m.root_digest)
+  buf.push_u32_le(m.entries.len().to_u32())
+
+  for e in m.entries {
+    buf.push_u64_le(e.path_hash)
+    buf.push_u64_le(e.size_bytes)
+    buf.push_u64_le(e.mtime_unix.to_u64())
+    buf.push_u32_le(e.ext_id.to_u32())
+  }
+  buf
+}
+
+/// Decodes `.bseek/manifest.bin` back into a `WorkspaceManifest`.
+pub fn decode_manifest(raw: [u8]) -> Option<WorkspaceManifest> {
+  let r = std.bytes.Reader.new(raw)
+  let magic = r.take(4)?
+  if magic[0] != 66 || magic[1] != 83 || magic[2] != 77 || magic[3] != 49 {
+    return .None
+  }
+  let version = r.u32_le()?
+  if version != 1 {
+    return .None
+  }
+  let root_digest = r.u64_le()?
+  let count = r.u32_le()?.to_u64()
+
+  let entries: Vec<FileFingerprint> = []
+  let i: u64 = 0
+  while i < count {
+    let ph = r.u64_le()?
+    let sz = r.u64_le()?
+    let mt = r.u64_le()?
+    let ext = r.u32_le()?.to_u16()
+    entries.push(FileFingerprint {
+      path_hash: ph,
+      size_bytes: sz,
+      mtime_unix: mt.to_i64(),
+      ext_id: ext,
+    })
+    i = i + 1
+  }
+
+  .Some(WorkspaceManifest {
+    root_digest: root_digest,
+    entries: entries,
+  })
+}
+
+/// Persists `.bseek/manifest.bin` inside `root/.bseek/`.
+pub fn save_manifest(root: str, m: WorkspaceManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+  let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
+  std.sys.Fs.make_dir_all(idx_dir)?
+  let encoded = encode_manifest(m)
+  std.sys.Fs.write(bseek.scanner.walk.join_path(idx_dir, "manifest.bin"), encoded.into_vec())?
+}
+
+/// Loads `.bseek/manifest.bin` from `root/.bseek/` if present.
+pub fn load_manifest(root: str) -> Option<WorkspaceManifest> needs { std.sys.Fs } {
+  let path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "manifest.bin")
+  let exists = std.sys.Fs.exists(path) ?? false
+  if !exists {
+    return .None
+  }
+  let buf = std.bytes.Bytes.new()
+  let ok = try {
+    std.sys.Fs.read_into(path, mut buf)?
+    true
+  } catch {
+    _ => false,
+  }
+  if !ok {
+    return .None
+  }
+  decode_manifest(buf.view_of())
+}
+
+/// Loads simple non-comment `.gitignore` patterns from `root/.gitignore` (returns empty vec if absent).
+pub fn load_gitignore_rules(root: str) -> Vec<str> needs { std.sys.Fs } {
+  let rules: Vec<str> = []
+  let gi_path = bseek.scanner.walk.join_path(root, ".gitignore")
+  let exists = std.sys.Fs.exists(gi_path) ?? false
+  if !exists {
+    return rules
+  }
+  let buf = std.bytes.Bytes.new()
+  let ok = try {
+    std.sys.Fs.read_into(gi_path, mut buf)?
+    true
+  } catch {
+    _ => false,
+  }
+  if !ok {
+    return rules
+  }
+
+  let text = std.text.from_utf8_lossy(buf.view_of())
+  let len = text.len()
+  let start: u64 = 0
+  let i: u64 = 0
+  while i <= len {
+    let at_end = i == len
+    if at_end || text.byte(i) == 10 {
+      let line = text[start..i].trim().clone()
+      if line.len() > 0 && !line.starts_with("#") && !line.starts_with("!") {
+        rules.push(line)
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  rules
+}
+
+/// Returns true if `rel_path` matches a simple `.gitignore` rule (exact name, `*.ext`, or `dir/`).
+pub fn is_ignored(rel_path: str, rules: Vec<str>) -> bool {
+  let base = path_basename(rel_path)
+  for rule in rules {
+    if rule.starts_with("*.") {
+      let suffix = rule[1..rule.len()].clone()
+      if base.ends_with(suffix) {
+        return true
+      }
+    } else if rule.ends_with("/") {
+      let bare = rule[0..(rule.len() - 1)].clone()
+      if rel_path.starts_with(rule) || rel_path == bare {
+        return true
+      }
+    } else {
+      if rel_path == rule || base == rule {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn path_basename(path: str) -> str {
+  let len = path.len()
+  let i = len
+  while i > 0 {
+    i = i - 1
+    if path.byte(i) == 47 {
+      return path[(i + 1)..len].clone()
+    }
+  }
+  path.clone()
+}
+
+test "manifest tracks added/modified/deleted files, round-trips binary, and matches gitignore rules" {
+  let a1 = bseek.store.arena.new_arena("/repo")
+  let _ = bseek.store.arena.push_node(mut a1, bseek.types.root_parent(), "main.blood", 1, false, 100, 1000)
+  let _ = bseek.store.arena.push_node(mut a1, bseek.types.root_parent(), "old.blood", 1, false, 50, 1000)
+
+  let m1 = from_arena(a1)
+  let raw = encode_manifest(m1)
+  match decode_manifest(raw.view_of()) {
+    .Some(restored) => {
+      assert restored.root_digest == m1.root_digest
+      let same_diff = diff_manifests(restored, m1)
+      assert !same_diff.is_dirty
+      assert same_diff.unchanged == 2
+    },
+    .None => assert false,
+  }
+
+  let a2 = bseek.store.arena.new_arena("/repo")
+  let _ = bseek.store.arena.push_node(mut a2, bseek.types.root_parent(), "main.blood", 1, false, 140, 2000)
+  let _ = bseek.store.arena.push_node(mut a2, bseek.types.root_parent(), "new.blood", 1, false, 80, 2000)
+  let m2 = from_arena(a2)
+  let delta = diff_manifests(m1, m2)
+  assert delta.is_dirty
+  assert delta.added == 1
+  assert delta.modified == 1
+  assert delta.deleted == 1
+
+  let rules: Vec<str> = ["*.patch", "bseek.exe", "dist/"]
+  assert is_ignored("bseek.exe", rules)
+  assert is_ignored("fix.patch", rules)
+  assert is_ignored("dist/out.bin", rules)
+  assert !is_ignored("src/main.blood", rules)
+}

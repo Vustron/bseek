@@ -1,0 +1,666 @@
+/// Tier-2 Int8 quantized semantic vector index (`.bseek/vectors.i8`) and hybrid RRF retrieval.
+namespace bseek.search.vector
+
+/// Vector dimensionality (256 signed Int8 lanes = 64 packed u32 words = 256 bytes per chunk).
+pub fn vector_dims() -> u64 {
+  256
+}
+
+/// Number of packed `u32` words storing one 256-dim Int8 vector (4 offset-binary lanes per `u32`).
+pub fn words_per_vec() -> u64 {
+  64
+}
+
+/// Contiguous Int8 vector slab mirrored on disk as `.bseek/vectors.i8`.
+/// Each chunk `cid` occupies `words[cid*64 .. (cid+1)*64]` plus a precomputed L2 squared norm.
+pub struct VectorStore {
+  pub chunk_count: u32,
+  pub words: Vec<u32>,
+  pub norm_sq: Vec<u64>,
+}
+
+/// Allocates an empty Int8 vector store.
+pub fn new_vector_store() -> VectorStore {
+  VectorStore {
+    chunk_count: 0,
+    words: [],
+    norm_sq: [],
+  }
+}
+
+/// Integer square root via Newton-Raphson in `u64` (zero float dependencies).
+pub fn isqrt(n: u64) -> u64 {
+  if n < 2 {
+    return n
+  }
+  let x = n
+  let y = (x + 1) / 2
+  while y < x {
+    x = y
+    y = (x + (n / x)) / 2
+  }
+  x
+}
+
+/// Projects one normalized feature string into the 256-dim signed accumulator using dual 32-bit hashes.
+fn project_feature(mut acc: Vec<i64>, feat: str, weight: i64) {
+  let h = bseek.store.manifest.hash_str_64(feat)
+  let dim1 = (h & 255)
+  let sign1: i64 = if ((h >> 8) & 1) == 0 { weight } else { -weight }
+  acc[dim1] = acc[dim1] + sign1
+
+  // Second orthogonal projection reduces hash collision variance across code vocabularies.
+  let dim2 = ((h >> 16) & 255)
+  let sign2: i64 = if ((h >> 24) & 1) == 0 { weight } else { -weight }
+  acc[dim2] = acc[dim2] + sign2
+}
+
+/// Splits text into lowercase identifier sub-tokens (handling snake_case, camelCase, and punctuation).
+pub fn tokenize_semantic(text: str) -> Vec<str> {
+  let tokens: Vec<str> = []
+  let len = text.len()
+  let cur = ""
+  let prev_lower = false
+  let i: u64 = 0
+
+  while i < len {
+    let b = text.byte(i)
+    let is_upper = b >= 65 && b <= 90
+    let is_lower = b >= 97 && b <= 122
+    let is_digit = b >= 48 && b <= 57
+
+    if is_upper || is_lower || is_digit {
+      // Split camelCase boundary (e.g. "FileArena" -> "file", "arena")
+      if is_upper && prev_lower && cur.len() > 0 {
+        tokens.push(cur)
+        cur = ""
+      }
+      let low_b = if is_upper { b + 32 } else { b }
+      cur.push(ascii_lower_char(low_b))
+      prev_lower = is_lower
+    } else {
+      if cur.len() > 0 {
+        tokens.push(cur)
+        cur = ""
+      }
+      prev_lower = false
+    }
+    i = i + 1
+  }
+
+  if cur.len() > 0 {
+    tokens.push(cur)
+  }
+  tokens
+}
+
+fn ascii_lower_char(b: u8) -> str {
+  let table = "0123456789abcdefghijklmnopqrstuvwxyz"
+  if b >= 48 && b <= 57 {
+    let idx = (b - 48).to_u64()
+    return table[idx..(idx + 1)].clone()
+  }
+  if b >= 97 && b <= 122 {
+    let idx = (10 + (b - 97)).to_u64()
+    return table[idx..(idx + 1)].clone()
+  }
+  ""
+}
+
+/// Projects token, subword 3-gram/4-gram, and bigram features into `acc`.
+fn accumulate_text_features(mut acc: Vec<i64>, text: str, base_weight: i64) {
+  let toks = tokenize_semantic(text)
+  let tcount = toks.len()
+  let max_toks: u64 = if tcount > 240 { 240 } else { tcount }
+  let i: u64 = 0
+
+  while i < max_toks {
+    let tok = toks[i]
+    let tlen = tok.len()
+    if tlen >= 2 {
+      project_feature(mut acc, "w:${tok}", base_weight * 3)
+
+      // Character 3-grams capture stems, prefixes, and typos (e.g. auth/authenticate, index/indexer)
+      if tlen >= 3 {
+        let g: u64 = 0
+        let gmax = tlen - 3
+        let gcap = if gmax > 10 { 10 } else { gmax }
+        while g <= gcap {
+          let tri = tok[g..(g + 3)].clone()
+          project_feature(mut acc, "3:${tri}", base_weight)
+          g = g + 1
+        }
+      }
+
+      // Character 4-grams sharpen root matching for longer identifiers
+      if tlen >= 4 {
+        let g4: u64 = 0
+        let g4max = tlen - 4
+        let g4cap = if g4max > 8 { 8 } else { g4max }
+        while g4 <= g4cap {
+          let quad = tok[g4..(g4 + 4)].clone()
+          project_feature(mut acc, "4:${quad}", base_weight)
+          g4 = g4 + 1
+        }
+      }
+
+      // Adjacent token bigram captures conceptual phrases ("token budget", "file arena")
+      if i + 1 < max_toks {
+        let next = toks[i + 1]
+        if next.len() >= 2 {
+          project_feature(mut acc, "b:${tok}_${next}", base_weight * 2)
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+/// Computes a 256-dim signed Int8 embedding (values in `-127..+127`) for `(symbol, body)`.
+pub fn embed_signed_i8(symbol: str, body: str) -> Vec<i64> {
+  let acc: Vec<i64> = []
+  let d: u64 = 0
+  while d < vector_dims() {
+    acc.push(0)
+    d = d + 1
+  }
+
+  accumulate_text_features(mut acc, symbol, 3)
+  accumulate_text_features(mut acc, body, 1)
+
+  let max_abs: i64 = 0
+  for v in acc {
+    let a = if v < 0 { -v } else { v }
+    if a > max_abs {
+      max_abs = a
+    }
+  }
+
+  let quant: Vec<i64> = []
+  if max_abs == 0 {
+    let z: u64 = 0
+    while z < vector_dims() {
+      quant.push(0)
+      z = z + 1
+    }
+    return quant
+  }
+
+  for v in acc {
+    let scaled = (v * 127) / max_abs
+    let clamped = if scaled > 127 {
+      127
+    } else if scaled < -127 {
+      -127
+    } else {
+      scaled
+    }
+    quant.push(clamped)
+  }
+  quant
+}
+
+/// Appends one signed Int8 vector (`-127..+127`, length 256) packed into 64 `u32` words.
+pub fn push_vector(mut store: VectorStore, vec_i8: Vec<i64>) {
+  let nsq: u64 = 0
+  let w: u64 = 0
+  while w < words_per_vec() {
+    let base = w * 4
+    let v0 = vec_i8[base]
+    let v1 = vec_i8[base + 1]
+    let v2 = vec_i8[base + 2]
+    let v3 = vec_i8[base + 3]
+
+    nsq = nsq + (v0 * v0).to_u64() + (v1 * v1).to_u64() + (v2 * v2).to_u64() + (v3 * v3).to_u64()
+
+    let b0 = (v0 + 128).to_u32() & 255
+    let b1 = (v1 + 128).to_u32() & 255
+    let b2 = (v2 + 128).to_u32() & 255
+    let b3 = (v3 + 128).to_u32() & 255
+    let packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    store.words.push(packed)
+    w = w + 1
+  }
+  store.norm_sq.push(nsq)
+  store.chunk_count = store.chunk_count + 1
+}
+
+/// Builds a `VectorStore` aligned 1:1 with `spans.records` by reading text chunks once from disk.
+pub fn build_vector_store(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  spans: bseek.store.span.SpanStore,
+) -> VectorStore needs { std.sys.Fs } {
+  let store = new_vector_store()
+  let cached_fid: u32 = bseek.types.root_parent()
+  let cached_text = ""
+
+  let cid: u64 = 0
+  while cid < spans.records.len() {
+    let rec = spans.records[cid]
+    let fid = rec.span.file_id
+    if fid != cached_fid {
+      cached_fid = fid
+      cached_text = ""
+      let rel = bseek.store.arena.relative_path(arena, fid)
+      let full = bseek.scanner.walk.join_path(root, rel)
+      let buf = std.bytes.Bytes.new()
+      let ok = try {
+        std.sys.Fs.read_into(full, mut buf)?
+        true
+      } catch {
+        _ => false,
+      }
+      if ok {
+        cached_text = std.text.from_utf8_lossy(buf.view_of())
+      }
+    }
+
+    let sym = bseek.store.span.chunk_symbol(spans, cid.to_u32())
+    let s = rec.span.start_byte.to_u64()
+    let e = if rec.span.end_byte.to_u64() <= cached_text.len() {
+      rec.span.end_byte.to_u64()
+    } else {
+      cached_text.len()
+    }
+    let body = if s < e { cached_text[s..e].clone() } else { "" }
+    let vec_i8 = embed_signed_i8(sym, body)
+    push_vector(mut store, vec_i8)
+    cid = cid + 1
+  }
+  store
+}
+
+/// Encodes `VectorStore` into `.bseek/vectors.i8` (magic "BSV1").
+pub fn encode_vectors(store: VectorStore) -> std.bytes.Bytes {
+  let count = store.chunk_count.to_u64()
+  let cap = 16 + (count * 8) + (store.words.len() * 4)
+  let buf = std.bytes.Bytes.with_capacity(cap)
+
+  buf.push_bytes(b"BSV1")
+  buf.push_u32_le(1)
+  buf.push_u32_le(vector_dims().to_u32())
+  buf.push_u32_le(store.chunk_count)
+
+  for nsq in store.norm_sq {
+    buf.push_u64_le(nsq)
+  }
+  for word in store.words {
+    buf.push_u32_le(word)
+  }
+  buf
+}
+
+/// Decodes `.bseek/vectors.i8` back into a `VectorStore`.
+pub fn decode_vectors(raw: [u8]) -> Option<VectorStore> {
+  let r = std.bytes.Reader.new(raw)
+  let magic = r.take(4)?
+  if magic[0] != 66 || magic[1] != 83 || magic[2] != 86 || magic[3] != 49 {
+    return .None
+  }
+  let version = r.u32_le()?
+  if version != 1 {
+    return .None
+  }
+  let dims = r.u32_le()?.to_u64()
+  if dims != vector_dims() {
+    return .None
+  }
+  let count = r.u32_le()?
+
+  let norm_sq: Vec<u64> = []
+  let i: u64 = 0
+  while i < count.to_u64() {
+    norm_sq.push(r.u64_le()?)
+    i = i + 1
+  }
+
+  let total_words = count.to_u64() * words_per_vec()
+  let words: Vec<u32> = []
+  let w: u64 = 0
+  while w < total_words {
+    words.push(r.u32_le()?)
+    w = w + 1
+  }
+
+  .Some(VectorStore {
+    chunk_count: count,
+    words: words,
+    norm_sq: norm_sq,
+  })
+}
+
+/// Persists `.bseek/vectors.i8` inside `root/.bseek/`.
+pub fn save_vectors(root: str, store: VectorStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+  let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
+  std.sys.Fs.make_dir_all(idx_dir)?
+  let encoded = encode_vectors(store)
+  std.sys.Fs.write(bseek.scanner.walk.join_path(idx_dir, "vectors.i8"), encoded.into_vec())?
+}
+
+/// Loads `.bseek/vectors.i8` from `root/.bseek/` if present.
+pub fn load_vectors(root: str) -> Option<VectorStore> needs { std.sys.Fs } {
+  let path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "vectors.i8")
+  let exists = std.sys.Fs.exists(path) ?? false
+  if !exists {
+    return .None
+  }
+  let buf = std.bytes.Bytes.new()
+  let ok = try {
+    std.sys.Fs.read_into(path, mut buf)?
+    true
+  } catch {
+    _ => false,
+  }
+  if !ok {
+    return .None
+  }
+  decode_vectors(buf.view_of())
+}
+
+/// Computes cosine similarity (0..1000) between a query Int8 vector and chunk `cid` in `store`.
+fn score_chunk_i8(q_vec: Vec<i64>, q_norm_sq: u64, store: VectorStore, cid: u64) -> u32 {
+  let d_norm_sq = store.norm_sq[cid]
+  if q_norm_sq == 0 || d_norm_sq == 0 {
+    return 0
+  }
+
+  let word_base = cid * words_per_vec()
+  let dot: i64 = 0
+  let w: u64 = 0
+  while w < words_per_vec() {
+    let packed = store.words[word_base + w]
+    let d0 = (packed & 255).to_i64() - 128
+    let d1 = ((packed >> 8) & 255).to_i64() - 128
+    let d2 = ((packed >> 16) & 255).to_i64() - 128
+    let d3 = ((packed >> 24) & 255).to_i64() - 128
+
+    let q_base = w * 4
+    dot = dot
+      + (q_vec[q_base] * d0)
+      + (q_vec[q_base + 1] * d1)
+      + (q_vec[q_base + 2] * d2)
+      + (q_vec[q_base + 3] * d3)
+    w = w + 1
+  }
+
+  if dot <= 0 {
+    return 0
+  }
+  let denom = isqrt(q_norm_sq * d_norm_sq)
+  if denom == 0 {
+    return 0
+  }
+  let millis = ((dot.to_u64() * 1000) / denom).to_u32()
+  if millis > 1000 { 1000 } else { millis }
+}
+
+/// Executes pure Int8 semantic vector search pre-filtered by `ExtBitmaps`.
+pub fn query_semantic(
+  raw_query: str,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans: bseek.store.span.SpanStore,
+  vectors: VectorStore,
+  ext_filter: str,
+  limit: u32,
+) -> Vec<bseek.types.SearchHit> {
+  let trimmed = raw_query.trim().clone()
+  if trimmed.len() == 0 || vectors.chunk_count == 0 {
+    return []
+  }
+
+  let q_vec = embed_signed_i8(trimmed, trimmed)
+  let q_norm_sq: u64 = 0
+  for v in q_vec {
+    q_norm_sq = q_norm_sq + (v * v).to_u64()
+  }
+  if q_norm_sq == 0 {
+    return []
+  }
+
+  let filter_buckets = bseek.search.lexical.parse_ext_buckets(ext_filter)
+  let use_mask = filter_buckets.len() > 0
+  let mask_words = if use_mask {
+    bseek.store.bitmap.union_buckets(bitmaps, filter_buckets)
+  } else {
+    []
+  }
+
+  let top_ids: Vec<u32> = []
+  let top_scores: Vec<u32> = []
+  let max_keep = limit.to_u64()
+
+  let total = if vectors.chunk_count.to_u64() < spans.records.len() {
+    vectors.chunk_count.to_u64()
+  } else {
+    spans.records.len()
+  }
+
+  let cid: u64 = 0
+  while cid < total {
+    let rec = spans.records[cid]
+    if !use_mask || bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id) {
+      let sc = score_chunk_i8(q_vec, q_norm_sq, vectors, cid)
+      if sc >= 80 {
+        insert_top_k(mut top_ids, mut top_scores, cid.to_u32(), sc, max_keep)
+      }
+    }
+    cid = cid + 1
+  }
+
+  let hits: Vec<bseek.types.SearchHit> = []
+  let i: u64 = 0
+  while i < top_ids.len() {
+    let id = top_ids[i]
+    let rec = spans.records[id.to_u64()]
+    let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+    let sym = bseek.store.span.chunk_symbol(spans, id)
+    let kind = bseek.extract.chunker.kind_label(rec.kind_id)
+    let end_line = rec.span.start_line + rec.span.line_count - 1
+    hits.push(bseek.types.SearchHit {
+      chunk_id: id,
+      rel_path: rel,
+      start_line: rec.span.start_line,
+      end_line: end_line,
+      kind: kind,
+      symbol: sym,
+      score_millis: top_scores[i],
+    })
+    i = i + 1
+  }
+  hits
+}
+
+fn insert_top_k(
+  mut ids: Vec<u32>,
+  mut scores: Vec<u32>,
+  cid: u32,
+  sc: u32,
+  max_keep: u64,
+) {
+  if max_keep == 0 {
+    return
+  }
+  if ids.len() >= max_keep {
+    let last = ids.len() - 1
+    if sc <= scores[last] {
+      return
+    }
+    ids[last] = cid
+    scores[last] = sc
+  } else {
+    ids.push(cid)
+    scores.push(sc)
+  }
+
+  let pos = ids.len() - 1
+  while pos > 0 && scores[pos] > scores[pos - 1] {
+    let tmp_id = ids[pos]
+    ids[pos] = ids[pos - 1]
+    ids[pos - 1] = tmp_id
+
+    let tmp_sc = scores[pos]
+    scores[pos] = scores[pos - 1]
+    scores[pos - 1] = tmp_sc
+    pos = pos - 1
+  }
+}
+
+/// Runs unified retrieval: "lex" (BM25 only), "sem" (Int8 vectors only), or "hybrid" (RRF fusion).
+pub fn query_hybrid(
+  raw_query: str,
+  mode: str,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans: bseek.store.span.SpanStore,
+  vectors: Option<VectorStore>,
+  ext_filter: str,
+  limit: u32,
+) -> Vec<bseek.types.SearchHit> needs { sql.Db } fails { sql.Error } {
+  if mode == "lex" {
+    return bseek.search.lexical.query_lexical(raw_query, arena, bitmaps, spans, ext_filter, limit)?
+  }
+
+  if mode == "sem" {
+    return match vectors {
+      .Some(vs) => query_semantic(raw_query, arena, bitmaps, spans, vs, ext_filter, limit),
+      .None => [],
+    }
+  }
+
+  // Default "hybrid": fuse lexical BM25 + Int8 semantic rankings via Reciprocal Rank Fusion (k = 60).
+  let pool_limit = limit * 2
+  let lex_hits = bseek.search.lexical.query_lexical(raw_query, arena, bitmaps, spans, ext_filter, pool_limit)?
+  let sem_hits = match vectors {
+    .Some(vs) => query_semantic(raw_query, arena, bitmaps, spans, vs, ext_filter, pool_limit),
+    .None => [],
+  }
+
+  if sem_hits.len() == 0 {
+    return truncate_hits(lex_hits, limit)
+  }
+  if lex_hits.len() == 0 {
+    return truncate_hits(sem_hits, limit)
+  }
+
+  let lex_ids: Vec<u32> = []
+  for h in lex_hits {
+    lex_ids.push(h.chunk_id)
+  }
+  let sem_ids: Vec<u32> = []
+  for h in sem_hits {
+    sem_ids.push(h.chunk_id)
+  }
+
+  let fused_ids = bseek.search.rrf.fuse_rankings(lex_ids, sem_ids)
+  let out: Vec<bseek.types.SearchHit> = []
+  let max_rrf = bseek.search.rrf.rrf_term_score(0, 60) * 2
+
+  for cid in fused_ids {
+    if out.len().to_u32() >= limit {
+      break
+    }
+    if cid.to_u64() >= spans.records.len() {
+      continue
+    }
+    let rec = spans.records[cid.to_u64()]
+    let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+    let sym = bseek.store.span.chunk_symbol(spans, cid)
+    let kind = bseek.extract.chunker.kind_label(rec.kind_id)
+    let end_line = rec.span.start_line + rec.span.line_count - 1
+
+    let rrf_raw = lookup_rrf_score(cid, lex_ids, sem_ids)
+    let scaled = if max_rrf > 0 { ((rrf_raw.to_u64() * 1000) / max_rrf.to_u64()).to_u32() } else { 1 }
+    let score_millis = if scaled == 0 { 1 } else if scaled > 1000 { 1000 } else { scaled }
+
+    out.push(bseek.types.SearchHit {
+      chunk_id: cid,
+      rel_path: rel,
+      start_line: rec.span.start_line,
+      end_line: end_line,
+      kind: kind,
+      symbol: sym,
+      score_millis: score_millis,
+    })
+  }
+  out
+}
+
+fn lookup_rrf_score(cid: u32, lex_ids: Vec<u32>, sem_ids: Vec<u32>) -> u32 {
+  let total: u32 = 0
+  let i: u64 = 0
+  while i < lex_ids.len() {
+    if lex_ids[i] == cid {
+      total = total + bseek.search.rrf.rrf_term_score(i.to_u32(), 60)
+      break
+    }
+    i = i + 1
+  }
+  let j: u64 = 0
+  while j < sem_ids.len() {
+    if sem_ids[j] == cid {
+      total = total + bseek.search.rrf.rrf_term_score(j.to_u32(), 60)
+      break
+    }
+    j = j + 1
+  }
+  total
+}
+
+fn truncate_hits(hits: Vec<bseek.types.SearchHit>, limit: u32) -> Vec<bseek.types.SearchHit> {
+  let out: Vec<bseek.types.SearchHit> = []
+  for h in hits {
+    if out.len().to_u32() >= limit {
+      break
+    }
+    out.push(bseek.types.SearchHit {
+      chunk_id: h.chunk_id,
+      rel_path: h.rel_path.clone(),
+      start_line: h.start_line,
+      end_line: h.end_line,
+      kind: h.kind.clone(),
+      symbol: h.symbol.clone(),
+      score_millis: h.score_millis,
+    })
+  }
+  out
+}
+
+test "int8 vectors encode, round-trip binary, retrieve morphological matches, and fuse via RRF" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    std.sys.Fs.make_dir_all("repo/src")?
+    std.sys.write_text(
+      "repo/src/auth.blood",
+      "namespace auth\n\npub fn authenticate_session(token: str) -> bool {\n  token.len() > 16\n}\n",
+    )?
+    std.sys.write_text(
+      "repo/src/disk.blood",
+      "namespace disk\n\npub fn rollup_directory_sizes() -> u64 {\n  4096\n}\n",
+    )?
+
+    let scanned = bseek.scanner.walk.scan_tree("repo")?
+    let spans = bseek.search.lexical.index_workspace_lexical("repo", scanned.arena)?
+    let vecs = build_vector_store("repo", scanned.arena, spans)
+    assert vecs.chunk_count.to_u64() == spans.records.len()
+
+    save_vectors("repo", vecs)?
+    let restored = match load_vectors("repo") {
+      .Some(v) => v,
+      .None => {
+        assert false
+        new_vector_store()
+      },
+    }
+
+    // Morphological/conceptual query ("authentication") misses exact FTS5 prefix but matches Int8 subwords
+    let sem_hits = query_semantic("authentication", scanned.arena, scanned.bitmaps, spans, restored, "blood", 5)
+    assert sem_hits.len() >= 1
+    assert sem_hits[0].rel_path == "src/auth.blood"
+
+    // Hybrid RRF query blends BM25 + Int8 semantic rankings
+    let hyb_hits = query_hybrid("authenticate session", "hybrid", scanned.arena, scanned.bitmaps, spans, .Some(restored), "blood", 5)?
+    assert hyb_hits.len() >= 1
+    assert hyb_hits[0].symbol == "authenticate_session"
+  }
+}
