@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<!-- site/index.html : bseek website, page structure and copy -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>bseek code search</title>
+<meta name="description" content="bseek is code search for coding agents, written in Blood. It returns the exact lines an agent needs, within a token budget.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#090909">
+<meta property="og:title" content="bseek: code search for coding agents, written in Blood">
+<meta property="og:description" content="Exact lines within a token budget. Symbols, callers, regex grep and ranked search from one local binary.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/anton-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">skip to content</a>
+<div class="vein" aria-hidden="true"></div>
+
+<header class="nav">
+  <a class="brand" href="#top" aria-label="bseek, back to top"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2C12 9 6 14.500 6 20.500a10 10 0 0 0 20 0C26 14.500 20 9 16 2Z"/></svg>bseek</a>
+  <nav aria-label="Sections">
+    <a href="#speed">speed</a>
+    <a href="#ranking">ranking</a>
+    <a href="#tools">tools</a>
+    <a href="#install">install</a>
+  </nav>
+  <a class="gh" href="https://github.com/Vustron/bseek">GitHub</a>
+  <button id="motion" class="quiet" type="button">pause motion</button>
+</header>
+
+<main id="main">
+  <section class="hero" id="top">
+    <canvas id="veins" aria-hidden="true"></canvas>
+    <div class="hero-copy">
+      <h1><canvas id="wordmark" aria-hidden="true"></canvas><span class="sr">bseek</span></h1>
+      <p class="lead">code search for coding agents, written in <a href="https://blood-lang.org">Blood</a>. it returns the <mark>exact lines</mark> within a <mark>token budget</mark>, so your agent stops reading whole files.</p>
+      <p class="actions"><a class="button" href="#install">install bseek</a><a href="https://github.com/Vustron/bseek">read the source</a></p>
+    </div>
+    <div class="console">
+      <p class="prompt"><span aria-hidden="true">$ </span><code>bseek -m q "<span id="typed"></span>"</code></p>
+      <ol id="hits" class="hits"></ol>
+      <div id="queries" class="chips" role="group" aria-label="Recorded searches"></div>
+      <p class="note">the veins are bseek's own 56 files. these are recorded results from v0.1.0.</p>
+    </div>
+    <p id="vein-tip" class="tip" hidden></p>
+  </section>
+
+  <section class="band speed" id="speed">
+    <div class="intro">
+      <h2>it stops before grep gets going</h2>
+      <p>every bar starts together and grows until its tool finishes. playback is slowed 5 times so you can see bseek at all.</p>
+      <button id="race-again" class="button" type="button">race again</button>
+    </div>
+    <div class="race">
+      <div id="race-tabs" class="tabs" role="group" aria-label="Race task"></div>
+      <div id="lanes" class="lanes"></div>
+      <p id="race-note" class="note"></p>
+      <p class="note">measured on a 4,986-file Laravel and React monorepo, Windows x64 release build.</p>
+    </div>
+  </section>
+
+  <section class="red" id="tokens">
+    <div class="band tokens">
+      <h2>read the function and leave the file</h2>
+      <p class="wide">the same <code>loginUser</code> lookup, poured out in tokens. bseek checks the file's size, time and a 64-bit hash before it hands over a line, and flags the span if the file has moved on.</p>
+      <canvas id="vials" aria-hidden="true"></canvas>
+      <ul class="doses">
+        <li><strong>~827</strong><span>whole file, with ripgrep or git grep</span></li>
+        <li><strong>192</strong><span>the span, with bseek</span></li>
+        <li><strong>24</strong><span>the same span asked for again</span></li>
+      </ul>
+    </div>
+    <svg id="drips" class="drips" viewBox="0 0 1200 170" preserveAspectRatio="none" aria-hidden="true"></svg>
+  </section>
+
+  <section class="band ranking" id="ranking">
+    <div class="intro-row">
+      <h2>two searches bleed into one ranking</h2>
+      <p>one search matches words, the other matches meaning. each rank is worth <code>100000 / (60 + rank)</code>, and a chunk found by both collects twice.</p>
+    </div>
+    <div id="fusion" class="fusion">
+      <canvas id="streams" aria-hidden="true"></canvas>
+      <div class="list" data-list="lex"><h3>words, BM25</h3><ol></ol></div>
+      <div class="list" data-list="sem"><h3>meaning, vectors</h3><ol></ol></div>
+      <div class="list fused" data-list="fused"><h3>fused</h3><ol></ol></div>
+    </div>
+    <p class="note">recorded for "parse gitignore rules" on bseek's own source. point at a row to follow its blood.</p>
+  </section>
+
+  <section class="band bits" id="bits">
+    <div class="grid-wrap">
+      <canvas id="cells" aria-hidden="true"></canvas>
+      <label class="squeeze" for="squeeze"><span>8 bits</span><input id="squeeze" type="range" min="0" max="100" value="0" aria-label="Squeeze the vector from 8 bits to 1 bit per dimension"><span>1 bit</span></label>
+    </div>
+    <div>
+      <h2>512 numbers clot down to 512 bits</h2>
+      <p class="figure"><strong id="bytes">520</strong> <span id="bytes-note">bytes per chunk, on disk</span></p>
+      <p>bseek screens every chunk with the 1-bit codes in memory, then reads only the shortlisted 8-bit rows from disk to score them exactly.</p>
+      <p>for 28,953 chunks that leaves 4.08 MB in memory and 14.36 MB of vectors on disk. the built-in embeddings run offline, and Ollama or any OpenAI-compatible endpoint can replace them.</p>
+      <p class="note">the pattern is an illustration of one vector.</p>
+    </div>
+  </section>
+
+  <section class="band files">
+    <div class="intro-row">
+      <h2>no raw source in the index</h2>
+      <p><code>.bseek/</code> holds pointers, hashes and codes. this is what a scan of bseek's own 480 KB tree leaves behind.</p>
+    </div>
+    <div id="organs" class="organs"></div>
+  </section>
+
+  <section class="band tools" id="tools">
+    <div>
+      <h2>five tools over MCP, or one command line</h2>
+      <div id="tool-tabs" class="tool-tabs" role="group" aria-label="bseek tools"></div>
+    </div>
+    <figure class="terminal">
+      <figcaption id="tool-cmd"></figcaption>
+      <pre tabindex="0" aria-label="Recorded output"><code id="tool-out"></code></pre>
+    </figure>
+    <p class="wide note">it understands the structure of Blood, PHP, TypeScript, JavaScript, Vue, Rust, Go, Python, SQL, Markdown, TOML, JSON and YAML. one workspace file searches many repositories at once.</p>
+  </section>
+
+  <section class="band install" id="install">
+    <h2>install bseek</h2>
+    <div>
+      <div id="install-tabs" class="tabs" role="group" aria-label="Platform"></div>
+      <div class="snippet">
+        <pre tabindex="0" aria-label="Install commands"><code id="install-code"></code></pre>
+        <span class="copy"><button id="copy" class="quiet" type="button">copy</button><span id="copied" role="status"></span></span>
+      </div>
+      <p id="install-note" class="note"></p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <a class="signature" href="https://vustron-vustronus.vercel.app" aria-label="Built by Vustron, visit the portfolio">
+    <span>built by</span>
+    <svg id="signature" class="brush" viewBox="0 -4 1000 470" aria-hidden="true">
+      <!-- site/index.html : Vustron's own brush signature and stroke order, taken from the portfolio -->
+      <defs>
+        <mask id="signature-strokes" maskUnits="userSpaceOnUse" x="-30" y="-30" width="1060" height="440">
+          <path d="M2 116L28 101L53 86L73 77L86 78L93 86L96 105L97 140L94 187L90 230L84 266L77 298L72 322" pathLength="1" stroke-width="57" style="--i:0"/>
+          <path d="M294 3L275 29L256 55L237 82L216 113L194 148L171 186L146 226L119 267L89 312L58 357L27 403L27 403" pathLength="1" stroke-width="57" style="--i:1"/>
+          <path d="M277 110L261 146L245 181L234 214L225 246L224 269L233 277L248 274L265 259L285 233L305 201L328 157L350 109L356 98" pathLength="1" stroke-width="50" style="--i:2"/>
+          <path d="M355 108L348 123L341 137L334 152L327 167L321 183L315 200L309 219L304 239L298 259L293 279L289 294" pathLength="1" stroke-width="50" style="--i:3"/>
+          <path d="M480 103L465 95L449 93L425 109L406 133L407 154L414 175L420 194L419 214L400 241L375 262L351 265L332 262" pathLength="1" stroke-width="50" style="--i:4"/>
+          <path d="M467 117L479 115L490 113L501 110L512 108L526 104L541 99L559 93L578 86L598 78L618 71L632 65" pathLength="1" stroke-width="43" style="--i:5"/>
+          <path d="M548 105L542 118L536 131L530 143L524 156L517 171L509 189L499 211L489 234L478 258L468 281L460 299" pathLength="1" stroke-width="52" style="--i:6"/>
+          <path d="M638 92L633 105L627 117L622 130L616 143L610 156L603 172L595 189L587 207L579 225L571 243L565 257" pathLength="1" stroke-width="47" style="--i:7"/>
+          <path d="M609 114L630 100L650 86L668 78L683 82L696 92L701 105L694 120L679 139L662 154L645 163L628 168L614 172" pathLength="1" stroke-width="39" style="--i:8"/>
+          <path d="M626 165L629 172L631 178L634 184L637 191L640 198L644 206L649 214L654 223L660 233L666 242L670 249" pathLength="1" stroke-width="43" style="--i:9"/>
+          <path d="M806 88L774 102L745 124L721 163L713 198L721 225L744 222L774 199L801 162L815 126L810 98L798 86L781 90L781 90" pathLength="1" stroke-width="38" style="--i:10"/>
+          <path d="M877 85L872 97L867 109L862 120L857 132L852 145L845 159L838 174L830 190L821 206L813 222L807 234" pathLength="1" stroke-width="43" style="--i:11"/>
+          <path d="M878 83L879 95L880 107L882 119L883 131L884 143L885 155L886 167L886 179L886 191L886 203L887 212" pathLength="1" stroke-width="41" style="--i:12"/>
+          <path d="M997 18L988 33L980 48L971 63L963 79L953 95L943 114L931 134L918 155L906 177L893 199L884 215" pathLength="1" stroke-width="39" style="--i:13"/>
+        </mask>
+        <mask id="signature-shape" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="382" style="mask-type:alpha"><image href="images/signature.png" x="-1.5" y="-3" width="1003" height="383.6"/></mask>
+        <linearGradient id="signature-blood"><stop offset="0" stop-color="#c4182f"/><stop offset=".25" stop-color="#ff3a55"/><stop offset=".5" stop-color="#c4182f"/><stop offset=".75" stop-color="#ff3a55"/><stop offset="1" stop-color="#c4182f"/></linearGradient>
+      </defs>
+      <g id="signature-drips" class="runs"></g>
+      <g mask="url(#signature-strokes)"><g mask="url(#signature-shape)"><rect class="flow" x="-1000" y="-4" width="2000" height="390" fill="url(#signature-blood)"/></g></g>
+    </svg>
+    <span class="url">vustron-vustronus.vercel.app</span>
+  </a>
+  <p class="foot"><a href="https://github.com/Vustron/bseek">GitHub</a><a href="https://github.com/Vustron/bseek/releases">releases</a><a href="https://blood-lang.org">Blood</a><span>MIT license</span></p>
+</footer>
+<noscript><p class="band">the animations and recorded searches need JavaScript. the full documentation is in the <a href="https://github.com/Vustron/bseek#readme">README</a>.</p></noscript>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
