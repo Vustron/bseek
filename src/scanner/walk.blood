@@ -326,7 +326,7 @@ fn walk_dir_recursive(
         0,
         true,
         0,
-        st.modified.ns / 1000000000,
+        st.modified.ns,
       )
       walk_dir_recursive(full_path, rel_path, dir_id, mut ignore_stack, mut arena, mut bitmaps, mut stats)?
     } else {
@@ -343,7 +343,7 @@ fn walk_dir_recursive(
         ext_id,
         false,
         st.len,
-        st.modified.ns / 1000000000,
+        st.modified.ns,
       )
       bseek.store.bitmap.set_bit(mut bitmaps, ext_id, file_id)
     }
@@ -366,8 +366,8 @@ pub fn save_tier0(
   let meta_bytes = bseek.store.arena.encode_arena(arena)
   let bmp_bytes = bseek.store.bitmap.encode_bitmaps(bitmaps)
 
-  std.sys.Fs.write(join_path(idx_dir, "meta.bin"), meta_bytes.into_vec())?
-  std.sys.Fs.write(join_path(idx_dir, "bitmaps.bin"), bmp_bytes.into_vec())?
+  std.sys.Fs.write_atomic(join_path(idx_dir, "meta.bin"), meta_bytes.view_of())?
+  std.sys.Fs.write_atomic(join_path(idx_dir, "bitmaps.bin"), bmp_bytes.view_of())?
 }
 
 /// Loads a previously persisted `FileArena` from `root/.bseek/meta.bin` if present.

@@ -3,11 +3,14 @@ namespace bseek
 /// CLI entrypoint for bseek: scan, tree, hybrid query, span fetch, in-binary HTTP embed, and MCP server.
 @derive(cli.Command)
 pub struct CliArgs {
-  @cli.Command(short: "m", help: "Mode: scan | rescan | tree | q | grep | span | embed | embed-run | embed-apply | bench | mcp", default: "tree")
+  @cli.Command(short: "m", help: "Mode: scan | rescan | tree | q | grep | span | ws-init | embed | embed-run | embed-apply | bench | mcp", default: "tree")
   mode: str,
 
   @cli.Command(short: "p", help: "Target workspace or drive path", default: ".")
   path: str,
+
+  @cli.Command(short: "r", help: "Optional repo alias filter for multi-repo workspaces", default: "")
+  repo: str,
 
   @cli.Command(short: "e", help: "Comma-separated ext/type filter (e.g. blood,md,rs)", default: "")
   ext: str,
@@ -152,8 +155,26 @@ fn run_query_cmd(
 } fails { std.sys.IoError, sql.Error } {
   let query_text = join_terms(args.terms)
   if query_text.len() == 0 {
-    std.sys.Stdio.write_out("usage: bseek -m q [-p path] [-e ext] [-k hybrid|lex|sem] <query>\n")?
+    std.sys.Stdio.write_out("usage: bseek -m q [-p path] [-r repo] [-e ext] [-k hybrid|lex|sem] <query>\n")?
     return
+  }
+
+  match bseek.store.workspace.load_workspace_config(args.path) {
+    .Some(ws_cfg) => {
+      let spec = bseek.mcp.server.FederatedQuerySpec {
+        query_text: query_text,
+        mode: args.kind.clone(),
+        ext_filter: args.ext.clone(),
+        repo_filter: args.repo.clone(),
+        limit: args.top,
+        max_tokens: args.max_tokens,
+        force_rescan: false,
+      }
+      let fed = bseek.mcp.server.exec_federated_query(args.path, ws_cfg, spec)?
+      std.sys.Stdio.write_out(fed.text)?
+      return
+    },
+    .None => {},
   }
 
   let arena = match bseek.scanner.walk.load_arena(args.path) {
@@ -179,10 +200,46 @@ fn run_query_cmd(
     bseek.scanner.walk.join_path(args.path, ".bseek"),
     "lexical.sqlite",
   )
-  let vectors = bseek.search.vector.load_vectors(args.path)
 
-  let hits = provide { sql.sqlite.Open(db_path, .{}) } {
-    bseek.search.vector.query_hybrid_with_vec(query_text, dense_qvec, args.kind, arena, bitmaps, spans, vectors, args.ext, args.top)?
+  let hits = if args.kind == "lex" {
+    let no_rq: Option<bseek.search.vector.RaBitQStore> = .None
+    provide { sql.sqlite.Open(db_path, .{}) } {
+      bseek.search.vector.query_hybrid_rabitq_pread(
+        args.path,
+        query_text,
+        dense_qvec,
+        args.kind,
+        arena,
+        bitmaps,
+        spans,
+        no_rq,
+        args.ext,
+        args.top,
+      )?
+    }
+  } else {
+    match bseek.search.vector.load_rabitq(args.path) {
+      .Some(rq) => provide { sql.sqlite.Open(db_path, .{}) } {
+        bseek.search.vector.query_hybrid_rabitq_pread(
+          args.path,
+          query_text,
+          dense_qvec,
+          args.kind,
+          arena,
+          bitmaps,
+          spans,
+          .Some(rq),
+          args.ext,
+          args.top,
+        )?
+      },
+      .None => {
+        let vectors = bseek.search.vector.load_vectors(args.path)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+          bseek.search.vector.query_hybrid_with_vec(query_text, dense_qvec, args.kind, arena, bitmaps, spans, vectors, args.ext, args.top)?
+        }
+      },
+    }
   }
   let toon = bseek.store.toon.format_hits_toon(args.path, hits, [], args.max_tokens)
   std.sys.Stdio.write_out(toon)?
@@ -251,8 +308,38 @@ pub fn run(
   std.sys.Random,
 } fails { std.sys.IoError, sql.Error } {
   match args.mode {
+    "ws-init" => {
+      let repos: Vec<bseek.store.workspace.WorkspaceRepo> = []
+      for raw in args.terms {
+        match bseek.store.workspace.parse_repo_spec_arg(raw) {
+          .Some(repo) => repos.push(repo),
+          .None => {},
+        }
+      }
+      if repos.len() == 0 {
+        std.sys.Stdio.write_out("usage: bseek -m ws-init -p <workspace_dir> alias1=<path1> alias2=<path2>\n")?
+        return
+      }
+      let cfg = bseek.store.workspace.WorkspaceConfig { repos: repos }
+      bseek.store.workspace.save_workspace_config(args.path, cfg)?
+      std.sys.Stdio.write_out("wrote ${args.path}/.bseek-workspace.json (${cfg.repos.len()} repos)\n")?
+    },
     "scan" | "rescan" => {
       let force_rebuild = args.mode == "rescan"
+      match bseek.store.workspace.load_workspace_config(args.path) {
+        .Some(ws_cfg) => {
+          let repos = bseek.store.workspace.filter_workspace_repos(ws_cfg, args.repo)
+          for repo in repos {
+            let report = bseek.store.incremental.sync_workspace(repo.path, force_rebuild)?
+            let total_fmt = bseek.store.arena.format_bytes(report.total_bytes)
+            std.sys.Stdio.write_out(
+              "[${repo.name}] ${report.mode} ${repo.path}: ${report.total_nodes} nodes (${total_fmt}), ${report.live_chunks} live/${report.tombstones} tombstones (+${report.added} ~${report.modified} -${report.deleted})\n"
+            )?
+          }
+          return
+        },
+        .None => {},
+      }
       let report = bseek.store.incremental.sync_workspace(args.path, force_rebuild)?
       let total_fmt = bseek.store.arena.format_bytes(report.total_bytes)
       let vec_kb = bseek.store.arena.format_bytes(
@@ -320,8 +407,31 @@ pub fn run(
     },
     "span" => {
       if args.terms.len() == 0 {
-        std.sys.Stdio.write_out("usage: bseek -m span [-p path] c0 [c4 ...]\n")?
+        std.sys.Stdio.write_out("usage: bseek -m span [-p path] c0 [repo:c4 ...]\n")?
         return
+      }
+      match bseek.store.workspace.load_workspace_config(args.path) {
+        .Some(_) => {
+          let h_arr = "["
+          let hi: u64 = 0
+          while hi < args.terms.len() {
+            if hi > 0 {
+              h_arr.push(",")
+            }
+            h_arr.push(bseek.mcp.jsonrpc.json_string(args.terms[hi]))
+            hi = hi + 1
+          }
+          h_arr.push("]")
+          let jp = bseek.mcp.jsonrpc.json_string(args.path)
+          let sess = bseek.mcp.server.new_session(args.path)
+          let res = bseek.mcp.server.exec_bseek_span(
+            mut sess,
+            "{\"path\":${jp},\"handles\":${h_arr},\"max_tokens\":${args.max_tokens},\"force\":true}",
+          )
+          std.sys.Stdio.write_out(res.text)?
+          return
+        },
+        .None => {},
       }
       let arena = match bseek.scanner.walk.load_arena(args.path) {
         .Some(a) => a,
@@ -389,7 +499,7 @@ pub fn run(
       bseek.mcp.server.serve_stdio(args.path)?
     },
     _ => {
-      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | rescan | tree | q | grep | span | embed | embed-run | embed-apply | bench | mcp)\n")?
+      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | rescan | tree | q | grep | span | ws-init | embed | embed-run | embed-apply | bench | mcp)\n")?
     },
   }
 }

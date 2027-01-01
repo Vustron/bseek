@@ -1,0 +1,239 @@
+/// Feature tests for Phase 9 scale architecture:
+/// 1) Positional `pread` (`Fs.read_exact_at`) verified spans with 64-bit `body_hash` (`BSC2`),
+/// 2) 1-bit RaBitQ screening (`vectors.b1`, `BSQ1`) + `pread` Int8 exact rerank on `vectors.i8`,
+/// 3) Federated multi-repo workspaces (`.bseek-workspace.json`) with scoped handles (`repo:cN`).
+namespace bseek.tests.feature.scale_pread_rabitq_workspace
+
+test "positional pread span reader verifies byte boundaries, line counts, and detects same-length in-place edits via body_hash" {
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "pread_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    let orig = "namespace billing\n\npub fn compute_tax(amount: u64) -> u64 {\n  amount * 12 / 100\n}\n\npub fn apply_discount(total: u64) -> u64 {\n  total - 5\n}\n"
+    std.sys.write_text("${root}/src/billing.blood", orig)?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+    bseek.scanner.prune.save_tier0_pruned(root, scanned)?
+
+    // Verify BSC2 round-trip preserves non-zero 64-bit body_hash for every chunk
+    let loaded_spans = match bseek.store.span.load_spans(root) {
+      .Some(s) => s,
+      .None => {
+        assert false
+        bseek.store.span.new_span_store()
+      },
+    }
+    assert loaded_spans.records.len() == spans.records.len()
+    assert loaded_spans.records.len() >= 2
+
+    // Locate `apply_discount` chunk (non-zero start_byte so leading `\n` pread check executes!)
+    let target_cid: u32 = 0
+    let found_target = false
+    let i: u64 = 0
+    while i < loaded_spans.records.len() {
+      let sym = bseek.store.span.chunk_symbol(loaded_spans, i.to_u32())
+      if sym == "apply_discount" {
+        target_cid = i.to_u32()
+        found_target = true
+        assert loaded_spans.records[i].body_hash != 0
+        assert loaded_spans.records[i].span.start_byte > 0
+      }
+      i = i + 1
+    }
+    assert found_target
+
+    // Force positional `pread` mode (`force_pread = true`) and verify exact output
+    let pread_ok = bseek.store.span.fetch_spans_with_mode(root, scanned.arena, loaded_spans, [target_cid], 500, true)
+    assert !pread_ok.has_error
+    assert pread_ok.ok_chunks.len() == 1
+    assert pread_ok.text.contains("apply_discount")
+    assert pread_ok.text.contains("total - 5")
+
+    // Same-length in-place mutation (`total - 5` -> `total - 9`, identical file size & line count!):
+    // Even if stat mtime matched (zeroed out in synthetic arena), `body_hash` MUST reject the stale span!
+    let tampered = "namespace billing\n\npub fn compute_tax(amount: u64) -> u64 {\n  amount * 12 / 100\n}\n\npub fn apply_discount(total: u64) -> u64 {\n  total - 9\n}\n"
+    assert tampered.len() == orig.len()
+    std.sys.write_text("${root}/src/billing.blood", tampered)?
+
+    // Copy arena with mtime_unix = 0 to prove `body_hash` alone catches same-length in-place edits under `pread`!
+    let arena_no_mtime = scanned.arena
+    let fid = loaded_spans.records[target_cid.to_u64()].span.file_id.to_u64()
+    let old_n = arena_no_mtime.nodes[fid]
+    arena_no_mtime.nodes[fid] = bseek.types.FileNode {
+      parent_idx: old_n.parent_idx,
+      name_offset: old_n.name_offset,
+      name_len: old_n.name_len,
+      ext_id: old_n.ext_id,
+      flags: old_n.flags,
+      size_bytes: old_n.size_bytes,
+      mtime_unix: 0,
+    }
+    let pread_stale = bseek.store.span.fetch_spans_with_mode(root, arena_no_mtime, loaded_spans, [target_cid], 500, true)
+    assert pread_stale.has_error
+    assert pread_stale.ok_chunks.len() == 0
+    assert pread_stale.text.contains("stale span hash")
+  }
+}
+
+test "1-bit RaBitQ screening with positional pread Int8 rerank matches exact Int8 scores and rejects gibberish" {
+  assert bseek.search.vector.popcount64(0) == 0
+  assert bseek.search.vector.popcount64(255) == 8
+  assert bseek.search.vector.popcount64(6148914691236517205) == 32
+
+  provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    let root = "rabitq_repo"
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.write_text(
+      "${root}/src/auth.blood",
+      "namespace auth\n\npub fn verify_jwt_session(token: str) -> bool {\n  token.len() > 24 && token.starts_with(\"eyJ\")\n}\n",
+    )?
+    std.sys.write_text(
+      "${root}/src/payroll.blood",
+      "namespace payroll\n\npub fn compute_overtime_deductions(hours: u32, rate: u32) -> u32 {\n  hours * rate\n}\n",
+    )?
+    std.sys.write_text(
+      "${root}/src/disk.blood",
+      "namespace disk\n\npub fn rollup_directory_sizes(total: u64) -> u64 {\n  total + 4096\n}\n",
+    )?
+
+    let scanned = bseek.scanner.prune.scan_tree_pruned(root)?
+    let spans = bseek.search.lexical.index_workspace_lexical(root, scanned.arena)?
+    let vecs = bseek.search.vector.build_vector_store(root, scanned.arena, spans)
+    bseek.scanner.prune.save_tier0_pruned(root, scanned)?
+    bseek.search.vector.save_vectors(root, vecs)?
+
+    // `save_vectors` automatically persists compact `.bseek/vectors.b1` (`BSQ1`, 80 bytes/chunk)
+    assert bseek.search.vector.rabitq_file_matches_count(root, spans.records.len())
+    let rq = match bseek.search.vector.load_rabitq(root) {
+      .Some(r) => r,
+      .None => {
+        assert false
+        bseek.search.vector.new_rabitq_store()
+      },
+    }
+    assert rq.chunk_count == vecs.chunk_count
+
+    // Stage 1 RaBitQ + Stage 2 pread Int8 rerank matches exact in-RAM `query_semantic` score & rank!
+    let q_vec = bseek.search.vector.embed_signed_i8("login authentication", "login authentication")
+    let exact_hits = bseek.search.vector.query_semantic_with_vec(q_vec, scanned.arena, scanned.bitmaps, spans, vecs, "blood", 5)
+    let rq_hits = bseek.search.vector.query_semantic_rabitq_pread(root, q_vec, scanned.arena, scanned.bitmaps, spans, rq, "blood", 5)
+    assert exact_hits.len() >= 1
+    assert rq_hits.len() >= 1
+    assert rq_hits[0].chunk_id == exact_hits[0].chunk_id
+    assert rq_hits[0].score_millis == exact_hits[0].score_millis
+    assert rq_hits[0].rel_path == "src/auth.blood"
+
+    // Gibberish returns empty under RaBitQ + pread Int8 rerank
+    let gib_q = bseek.search.vector.embed_signed_i8("xqzvplmkj9941blarg", "xqzvplmkj9941blarg")
+    let gib_hits = bseek.search.vector.query_semantic_rabitq_pread(root, gib_q, scanned.arena, scanned.bitmaps, spans, rq, "", 5)
+    assert gib_hits.len() == 0
+
+    // Hybrid RaBitQ + BM25 RRF works seamlessly
+    let no_q: Option<Vec<i64>> = .None
+    let hyb = bseek.search.vector.query_hybrid_rabitq_pread(
+      root,
+      "overtime deductions",
+      no_q,
+      "hybrid",
+      scanned.arena,
+      scanned.bitmaps,
+      spans,
+      .Some(rq),
+      "blood",
+      5,
+    )?
+    assert hyb.len() >= 1
+    assert hyb[0].symbol == "compute_overtime_deductions"
+  }
+}
+
+test "federated multi-repo workspace routes scoped queries, repo filters, symbol lookup, grep, and spans across independent shards" {
+  provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+    let ws = "multi_ws"
+    let repo_a = "repo_ppl"
+    let repo_b = "repo_hrs"
+    std.sys.Fs.make_dir_all("${repo_a}/app")?
+    std.sys.Fs.make_dir_all("${repo_b}/src")?
+
+    std.sys.write_text(
+      "${repo_a}/app/LeaveController.php",
+      "<?php\nclass LeaveController {\n  public function approveLeaveRequest() {\n    return 'approved';\n  }\n}\n",
+    )?
+    std.sys.write_text(
+      "${repo_b}/src/PayrollLedger.ts",
+      "export class PayrollLedger {}\n\nexport function computeNetSalary(gross: number): number {\n  return gross - 100;\n}\n",
+    )?
+
+    // Register both independent repos via `bseek -m ws-init`
+    let init_args: bseek.CliArgs = cli.parse(["-m", "ws-init", "-p", ws.clone(), "ppl=${repo_a}", "hrs=${repo_b}"])?
+    bseek.run(init_args)?
+
+    // Sync both shards via federated `-m scan`
+    let scan_args: bseek.CliArgs = cli.parse(["-m", "scan", "-p", ws.clone()])?
+    bseek.run(scan_args)?
+
+    let session = bseek.mcp.server.new_session(ws)
+
+    // 1. Federated bseek_query finds PHP symbol in `ppl` and emits scoped handle `ppl:cN`
+    let q_ppl = bseek.mcp.server.exec_bseek_query(mut session, "{\"query\":\"approveLeaveRequest\",\"mode\":\"hybrid\"}")?
+    assert !q_ppl.is_error
+    assert q_ppl.text.contains("ppl:c")
+    assert q_ppl.text.contains("LeaveController.approveLeaveRequest")
+
+    // 2. Repo filter isolates `hrs` without returning `ppl` results
+    let q_hrs = bseek.mcp.server.exec_bseek_query(mut session, "{\"query\":\"computeNetSalary\",\"repo\":\"hrs\",\"mode\":\"hybrid\"}")?
+    assert !q_hrs.is_error
+    assert q_hrs.text.contains("hrs:c")
+    assert q_hrs.text.contains("computeNetSalary")
+    assert !q_hrs.text.contains("LeaveController")
+
+    // 3. Federated bseek_span resolves scoped handles from BOTH repos in a single call
+    let sp_a = match bseek.store.span.load_spans(repo_a) {
+      .Some(s) => s,
+      .None => {
+        assert false
+        bseek.store.span.new_span_store()
+      },
+    }
+    let sp_b = match bseek.store.span.load_spans(repo_b) {
+      .Some(s) => s,
+      .None => {
+        assert false
+        bseek.store.span.new_span_store()
+      },
+    }
+    let cid_a: u32 = 0
+    let ai: u64 = 0
+    while ai < sp_a.records.len() {
+      if bseek.store.span.chunk_symbol(sp_a, ai.to_u32()).contains("approveLeaveRequest") {
+        cid_a = ai.to_u32()
+      }
+      ai = ai + 1
+    }
+    let cid_b: u32 = 0
+    let bi: u64 = 0
+    while bi < sp_b.records.len() {
+      if bseek.store.span.chunk_symbol(sp_b, bi.to_u32()).contains("computeNetSalary") {
+        cid_b = bi.to_u32()
+      }
+      bi = bi + 1
+    }
+    let fed_span = bseek.mcp.server.exec_bseek_span(
+      mut session,
+      "{\"handles\":[\"ppl:c${cid_a}\",\"hrs:c${cid_b}\"]}",
+    )
+    assert !fed_span.is_error
+    assert fed_span.text.contains("return 'approved';")
+    assert fed_span.text.contains("return gross - 100;")
+
+    // 4. Federated bseek_symbol & bseek_grep work across shards
+    let fed_sym = bseek.mcp.server.exec_bseek_symbol(session, "{\"symbol\":\"PayrollLedger\"}")
+    assert !fed_sym.is_error
+    assert fed_sym.text.contains("hrs:c")
+
+    let fed_grep = bseek.mcp.server.exec_bseek_grep(session, "{\"pattern\":\"approved\"}")
+    assert !fed_grep.is_error
+    assert fed_grep.text.contains("ppl:c")
+    assert fed_grep.text.contains("LeaveController.php:4")
+  }
+}

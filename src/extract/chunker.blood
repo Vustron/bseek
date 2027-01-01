@@ -1,9 +1,9 @@
 namespace bseek.extract.chunker
 
 /// Multi-language structural chunker emitting exact byte offsets, scoped symbols, and call refs.
-/// Maximum file size indexed by Tier-1 lexical search (2 MiB) to skip minified/generated blobs.
+/// Maximum file size indexed by Tier-1 lexical search (16 MiB; safe with positional `pread` span reads).
 pub fn max_indexable_bytes() -> u64 {
-  2097152
+  16777216
 }
 
 /// Returns true if `ext_id` is a text, code, docs, or config bucket suitable for lexical chunking.

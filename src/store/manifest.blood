@@ -225,7 +225,7 @@ pub fn save_manifest(root: str, m: WorkspaceManifest) needs { std.sys.Fs } fails
   let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
   std.sys.Fs.make_dir_all(idx_dir)?
   let encoded = encode_manifest(m)
-  std.sys.Fs.write(bseek.scanner.walk.join_path(idx_dir, "manifest.bin"), encoded.into_vec())?
+  std.sys.Fs.write_atomic(bseek.scanner.walk.join_path(idx_dir, "manifest.bin"), encoded.view_of())?
 }
 
 /// Loads `.bseek/manifest.bin` from `root/.bseek/` if present.

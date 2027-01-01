@@ -433,12 +433,14 @@ pub fn decode_vectors(raw: [u8]) -> Option<VectorStore> {
   })
 }
 
-/// Persists `.bseek/vectors.i8` inside `root/.bseek/`.
+/// Atomically persists `.bseek/vectors.i8` and its compact 1-bit RaBitQ screening slab `.bseek/vectors.b1`.
 pub fn save_vectors(root: str, store: VectorStore) needs { std.sys.Fs } fails { std.sys.IoError } {
   let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
   std.sys.Fs.make_dir_all(idx_dir)?
   let encoded = encode_vectors(store)
-  std.sys.Fs.write(bseek.scanner.walk.join_path(idx_dir, "vectors.i8"), encoded.into_vec())?
+  std.sys.Fs.write_atomic(bseek.scanner.walk.join_path(idx_dir, "vectors.i8"), encoded.view_of())?
+  let rq = build_rabitq_from_vectors(store)
+  save_rabitq(root, rq)?
 }
 
 /// Checks in O(1) via `Fs.stat` whether `.bseek/vectors.i8` exists with exact byte length for `expected_chunks`.
@@ -814,3 +816,723 @@ fn lookup_rrf_score(cid: u32, lex_ids: Vec<u32>, sem_ids: Vec<u32>) -> u32 {
   total
 }
 
+
+
+/// Compact 1-bit RaBitQ screening index (`.bseek/vectors.b1`, magic `BSQ1`, 80 bytes/chunk on disk).
+/// Uses deterministic Rademacher + 512-point integer FWHT rotation with 4-bit asymmetric query bit-planes
+/// to shortlist top-K candidates in RAM (~8 MB per 100k chunks), then reranks via positional `pread` on `vectors.i8`.
+pub struct RaBitQStore {
+  pub chunk_count: u32,
+  pub codes: Vec<u64>,
+  pub norm_sq: Vec<u64>,
+  pub weights: Vec<u32>,
+  pub pops: Vec<u16>,
+}
+
+/// Number of `u64` words per 512-bit RaBitQ doc code (8 words = 64 bytes).
+pub fn rabitq_words_per_vec() -> u64 {
+  8
+}
+
+/// Allocates an empty `RaBitQStore`.
+pub fn new_rabitq_store() -> RaBitQStore {
+  RaBitQStore {
+    chunk_count: 0,
+    codes: [],
+    norm_sq: [],
+    weights: [],
+    pops: [],
+  }
+}
+
+/// Overflow-free SWAR 64-bit population count (`0..64`) without requiring hardware intrinsics.
+pub fn popcount64(x: u64) -> u64 {
+  let v = x - ((x >> 1) & 6148914691236517205)
+  let v2 = (v & 3689348814741910323) + ((v >> 2) & 3689348814741910323)
+  let v3 = (v2 + (v2 >> 4)) & 1085102592571150095
+  let v4 = v3 + (v3 >> 8)
+  let v5 = v4 + (v4 >> 16)
+  let v6 = v5 + (v5 >> 32)
+  v6 & 127
+}
+
+fn rademacher_sign(dim: u64) -> i64 {
+  let mask32: u64 = 4294967295
+  let x = ((dim + 1) * 2654435761) & mask32
+  let x2 = ((x ^ (x >> 16)) * 2246822519) & mask32
+  if ((x2 >> 13) & 1) == 0 { 1 } else { -1 }
+}
+
+/// Applies deterministic Rademacher sign flips followed by an exact in-place 512-point integer FWHT rotation.
+fn fwht_rotate_512(vec: Vec<i64>) -> Vec<i64> {
+  let a: Vec<i64> = []
+  let i: u64 = 0
+  while i < 512 {
+    let v: i64 = if i < vec.len() { vec[i] } else { 0 }
+    a.push(v * rademacher_sign(i))
+    i = i + 1
+  }
+  let h: u64 = 1
+  while h < 512 {
+    let step = h * 2
+    let base: u64 = 0
+    while base < 512 {
+      let j: u64 = 0
+      while j < h {
+        let u = a[base + j]
+        let v = a[base + j + h]
+        a[base + j] = u + v
+        a[base + j + h] = u - v
+        j = j + 1
+      }
+      base = base + step
+    }
+    h = step
+  }
+  a
+}
+
+fn unpack_chunk_i64(store: VectorStore, cid: u64) -> Vec<i64> {
+  let out: Vec<i64> = []
+  let word_base = cid * words_per_vec()
+  let w: u64 = 0
+  while w < words_per_vec() {
+    let packed = store.words[word_base + w]
+    out.push((packed & 255).to_i64() - 128)
+    out.push(((packed >> 8) & 255).to_i64() - 128)
+    out.push(((packed >> 16) & 255).to_i64() - 128)
+    out.push(((packed >> 24) & 255).to_i64() - 128)
+    w = w + 1
+  }
+  out
+}
+
+/// Builds a compact 1-bit RaBitQ screening store aligned 1:1 with `store`.
+pub fn build_rabitq_from_vectors(store: VectorStore) -> RaBitQStore {
+  if store.chunk_count == 0 {
+    return new_rabitq_store()
+  }
+  let count = store.chunk_count.to_u64()
+  let w_per = rabitq_words_per_vec()
+  let codes: Vec<u64> = []
+  let norm_sq: Vec<u64> = []
+  let weights: Vec<u32> = []
+  let pops: Vec<u16> = []
+
+  let cid: u64 = 0
+  while cid < count {
+    let nsq = store.norm_sq[cid]
+    norm_sq.push(nsq)
+    if nsq == 0 {
+      let zw: u64 = 0
+      while zw < w_per {
+        codes.push(0)
+        zw = zw + 1
+      }
+      weights.push(0)
+      pops.push(0)
+    } else {
+      let raw_v = unpack_chunk_i64(store, cid)
+      let rot = fwht_rotate_512(raw_v)
+      let w0: u64 = 0
+      let w1: u64 = 0
+      let w2: u64 = 0
+      let w3: u64 = 0
+      let w4: u64 = 0
+      let w5: u64 = 0
+      let w6: u64 = 0
+      let w7: u64 = 0
+      let l1: u64 = 0
+      let pop: u16 = 0
+
+      let d: u64 = 0
+      while d < 512 {
+        let rv = rot[d]
+        let abs_v = if rv < 0 { (-rv).to_u64() } else { rv.to_u64() }
+        l1 = l1 + abs_v
+        if rv >= 0 {
+          let bit: u64 = 1 << (d & 63)
+          let wi = d >> 6
+          if wi == 0 {
+            w0 = w0 | bit
+          } else if wi == 1 {
+            w1 = w1 | bit
+          } else if wi == 2 {
+            w2 = w2 | bit
+          } else if wi == 3 {
+            w3 = w3 | bit
+          } else if wi == 4 {
+            w4 = w4 | bit
+          } else if wi == 5 {
+            w5 = w5 | bit
+          } else if wi == 6 {
+            w6 = w6 | bit
+          } else {
+            w7 = w7 | bit
+          }
+          pop = pop + 1
+        }
+        d = d + 1
+      }
+      codes.push(w0)
+      codes.push(w1)
+      codes.push(w2)
+      codes.push(w3)
+      codes.push(w4)
+      codes.push(w5)
+      codes.push(w6)
+      codes.push(w7)
+
+      let damp_root = isqrt(nsq + 80000)
+      let denom = l1 * damp_root
+      let rw: u32 = if denom > 0 {
+        let scaled = (nsq * 100000) / denom
+        if scaled == 0 { 1 } else if scaled > 4294967295 { 4294967295 } else { scaled.to_u32() }
+      } else {
+        0
+      }
+      weights.push(rw)
+      pops.push(pop)
+    }
+    cid = cid + 1
+  }
+
+  RaBitQStore {
+    chunk_count: store.chunk_count,
+    codes: codes,
+    norm_sq: norm_sq,
+    weights: weights,
+    pops: pops,
+  }
+}
+
+/// Encodes `RaBitQStore` into `.bseek/vectors.b1` (magic `BSQ1`, fixed 80 bytes/chunk).
+pub fn encode_rabitq(store: RaBitQStore) -> std.bytes.Bytes {
+  let count = store.chunk_count.to_u64()
+  let cap = 16 + (count * 80)
+  let buf = std.bytes.Bytes.with_capacity(cap)
+
+  buf.push_bytes(b"BSQ1")
+  buf.push_u32_le(1)
+  buf.push_u32_le(vector_dims().to_u32())
+  buf.push_u32_le(store.chunk_count)
+
+  let i: u64 = 0
+  while i < count {
+    let base = i * 8
+    let w: u64 = 0
+    while w < 8 {
+      buf.push_u64_le(store.codes[base + w])
+      w = w + 1
+    }
+    buf.push_u64_le(store.norm_sq[i])
+    buf.push_u32_le(store.weights[i])
+    buf.push_u16_le(store.pops[i])
+    buf.push_u16_le(0)
+    i = i + 1
+  }
+  buf
+}
+
+/// Decodes `.bseek/vectors.b1` (`BSQ1`) back into a `RaBitQStore`.
+pub fn decode_rabitq(raw: [u8]) -> Option<RaBitQStore> {
+  let r = std.bytes.Reader.new(raw)
+  let magic = r.take(4)?
+  if magic[0] != 66 || magic[1] != 83 || magic[2] != 81 || magic[3] != 49 {
+    return .None
+  }
+  let version = r.u32_le()?
+  if version != 1 {
+    return .None
+  }
+  let dims = r.u32_le()?.to_u64()
+  if dims != vector_dims() {
+    return .None
+  }
+  let count = r.u32_le()?
+
+  let codes: Vec<u64> = []
+  let norm_sq: Vec<u64> = []
+  let weights: Vec<u32> = []
+  let pops: Vec<u16> = []
+
+  let i: u64 = 0
+  while i < count.to_u64() {
+    let w: u64 = 0
+    while w < 8 {
+      codes.push(r.u64_le()?)
+      w = w + 1
+    }
+    norm_sq.push(r.u64_le()?)
+    weights.push(r.u32_le()?)
+    pops.push(r.u16_le()?)
+    let _pad = r.u16_le()?
+    i = i + 1
+  }
+
+  .Some(RaBitQStore {
+    chunk_count: count,
+    codes: codes,
+    norm_sq: norm_sq,
+    weights: weights,
+    pops: pops,
+  })
+}
+
+/// Atomically persists `.bseek/vectors.b1` inside `root/.bseek/`.
+pub fn save_rabitq(root: str, store: RaBitQStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+  let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
+  std.sys.Fs.make_dir_all(idx_dir)?
+  let encoded = encode_rabitq(store)
+  std.sys.Fs.write_atomic(bseek.scanner.walk.join_path(idx_dir, "vectors.b1"), encoded.view_of())?
+}
+
+/// Checks in O(1) via `Fs.stat` whether `.bseek/vectors.b1` exists with exact byte length for `expected_chunks`.
+pub fn rabitq_file_matches_count(root: str, expected_chunks: u64) -> bool needs { std.sys.Fs } {
+  let path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "vectors.b1")
+  let st = std.sys.Fs.stat(path) ?? { return false }
+  let expected_bytes: u64 = 16 + (expected_chunks * 80)
+  st.len == expected_bytes
+}
+
+/// Loads `.bseek/vectors.b1` from `root/.bseek/` if present.
+pub fn load_rabitq(root: str) -> Option<RaBitQStore> needs { std.sys.Fs } {
+  let path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "vectors.b1")
+  let exists = std.sys.Fs.exists(path) ?? false
+  if !exists {
+    return .None
+  }
+  let buf = std.bytes.Bytes.new()
+  let ok = try {
+    std.sys.Fs.read_into(path, mut buf)?
+    true
+  } catch {
+    std.sys.IoError { .. } => false,
+  }
+  if !ok {
+    return .None
+  }
+  decode_rabitq(buf.view_of())
+}
+
+struct RaBitQQuery4 {
+  planes: Vec<u64>,
+  plane_pops: Vec<i64>,
+  q_min_100: i64,
+  q_scale_100: i64,
+}
+
+fn prepare_rabitq_query4(q_vec: Vec<i64>) -> Option<RaBitQQuery4> {
+  let rot = fwht_rotate_512(q_vec)
+  let q_min = rot[0]
+  let q_max = rot[0]
+  let i: u64 = 1
+  while i < 512 {
+    if rot[i] < q_min {
+      q_min = rot[i]
+    }
+    if rot[i] > q_max {
+      q_max = rot[i]
+    }
+    i = i + 1
+  }
+  let span = q_max - q_min
+  if span <= 0 {
+    return .None
+  }
+
+  let planes: Vec<u64> = []
+  let pi: u64 = 0
+  while pi < 32 {
+    planes.push(0)
+    pi = pi + 1
+  }
+  let plane_pops: Vec<i64> = [0, 0, 0, 0]
+
+  let d: u64 = 0
+  while d < 512 {
+    let q4_raw = (((rot[d] - q_min) * 15) + (span / 2)) / span
+    let q4 = if q4_raw < 0 { 0 } else if q4_raw > 15 { 15 } else { q4_raw }
+    let wi = d >> 6
+    let bit: u64 = 1 << (d & 63)
+    if (q4 & 1) != 0 {
+      planes[wi] = planes[wi] | bit
+      plane_pops[0] = plane_pops[0] + 1
+    }
+    if (q4 & 2) != 0 {
+      planes[8 + wi] = planes[8 + wi] | bit
+      plane_pops[1] = plane_pops[1] + 1
+    }
+    if (q4 & 4) != 0 {
+      planes[16 + wi] = planes[16 + wi] | bit
+      plane_pops[2] = plane_pops[2] + 1
+    }
+    if (q4 & 8) != 0 {
+      planes[24 + wi] = planes[24 + wi] | bit
+      plane_pops[3] = plane_pops[3] + 1
+    }
+    d = d + 1
+  }
+
+  .Some(RaBitQQuery4 {
+    planes: planes,
+    plane_pops: plane_pops,
+    q_min_100: q_min * 100,
+    q_scale_100: (span * 100) / 15,
+  })
+}
+
+fn score_rabitq_4bx1b(q4: RaBitQQuery4, rq: RaBitQStore, cid: u64) -> i64 {
+  let d_w = rq.weights[cid].to_i64()
+  if d_w == 0 {
+    return 0
+  }
+  let base = cid * 8
+  let p0: u64 = 0
+  let p1: u64 = 0
+  let p2: u64 = 0
+  let p3: u64 = 0
+  let w: u64 = 0
+  while w < 8 {
+    let dw = rq.codes[base + w]
+    p0 = p0 + popcount64(q4.planes[w] & dw)
+    p1 = p1 + popcount64(q4.planes[8 + w] & dw)
+    p2 = p2 + popcount64(q4.planes[16 + w] & dw)
+    p3 = p3 + popcount64(q4.planes[24 + w] & dw)
+    w = w + 1
+  }
+
+  let dot_scaled = ((2 * p0.to_i64()) - q4.plane_pops[0])
+    + (((2 * p1.to_i64()) - q4.plane_pops[1]) * 2)
+    + (((2 * p2.to_i64()) - q4.plane_pops[2]) * 4)
+    + (((2 * p3.to_i64()) - q4.plane_pops[3]) * 8)
+
+  let d_signed_sum = (2 * rq.pops[cid].to_i64()) - 512
+  let est_dot_bar = (dot_scaled * q4.q_scale_100) + (q4.q_min_100 * d_signed_sum)
+  if est_dot_bar <= 0 {
+    return 0
+  }
+  (est_dot_bar / 100) * d_w
+}
+
+fn insert_top_k_i64(
+  mut ids: Vec<u32>,
+  mut scores: Vec<i64>,
+  cid: u32,
+  sc: i64,
+  max_keep: u64,
+) {
+  if max_keep == 0 {
+    return
+  }
+  if ids.len() >= max_keep {
+    let last = ids.len() - 1
+    if sc <= scores[last] {
+      return
+    }
+    ids[last] = cid
+    scores[last] = sc
+  } else {
+    ids.push(cid)
+    scores.push(sc)
+  }
+  let pos = ids.len() - 1
+  while pos > 0 && scores[pos] > scores[pos - 1] {
+    let tid = ids[pos]
+    ids[pos] = ids[pos - 1]
+    ids[pos - 1] = tid
+    let tsc = scores[pos]
+    scores[pos] = scores[pos - 1]
+    scores[pos - 1] = tsc
+    pos = pos - 1
+  }
+}
+
+/// Computes exact Int8 damped cosine similarity (0..1000) directly from a 512-byte `pread` slice of `vectors.i8`.
+fn score_raw_512_i8(q_vec: Vec<i64>, q_norm_sq: u64, raw: Vec<u8>, d_norm_sq: u64) -> u32 {
+  if q_norm_sq == 0 || d_norm_sq == 0 || raw.len() < 512 {
+    return 0
+  }
+  let dot: i64 = 0
+  let i: u64 = 0
+  while i < 512 {
+    let d0 = raw[i].to_i64() - 128
+    let d1 = raw[i + 1].to_i64() - 128
+    let d2 = raw[i + 2].to_i64() - 128
+    let d3 = raw[i + 3].to_i64() - 128
+    dot = dot
+      + (q_vec[i] * d0)
+      + (q_vec[i + 1] * d1)
+      + (q_vec[i + 2] * d2)
+      + (q_vec[i + 3] * d3)
+    i = i + 4
+  }
+  if dot <= 0 {
+    return 0
+  }
+  let denom = isqrt(q_norm_sq * (d_norm_sq + 80000))
+  if denom == 0 {
+    return 0
+  }
+  let millis = ((dot.to_u64() * 1000) / denom).to_u32()
+  if millis > 1000 { 1000 } else { millis }
+}
+
+struct RerankResult {
+  ids: Vec<u32>,
+  scores: Vec<u32>,
+}
+
+fn rerank_candidates_pread_io(
+  vec_path: str,
+  vec_count: u64,
+  q_vec: Vec<i64>,
+  q_norm_sq: u64,
+  rq: RaBitQStore,
+  cand_ids: Vec<u32>,
+  max_keep: u64,
+) -> RerankResult needs { std.sys.Fs } fails { std.sys.IoError } {
+  let fd = std.sys.Fs.open(vec_path, std.sys.OpenHow.ReadNonBlock)?
+  let top_ids: Vec<u32> = []
+  let top_scores: Vec<u32> = []
+  let min_sc = min_semantic_score()
+  let data_base: u64 = 16 + (vec_count * 8)
+
+  let i: u64 = 0
+  while i < cand_ids.len() {
+    let cid = cand_ids[i]
+    let cid_u = cid.to_u64()
+    if cid_u < vec_count {
+      let off = data_base + (cid_u * 512)
+      let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read_exact_at(fd, off, 512)?)
+      } catch {
+        std.sys.IoError { .. } => .None,
+      }
+      match raw_opt {
+        .Some(raw) => {
+          let sc = score_raw_512_i8(q_vec, q_norm_sq, raw, rq.norm_sq[cid_u])
+          if sc >= min_sc {
+            insert_top_k(mut top_ids, mut top_scores, cid, sc, max_keep)
+          }
+        },
+        .None => {},
+      }
+    }
+    i = i + 1
+  }
+  std.sys.Fs.close_quiet(move fd)
+  RerankResult { ids: top_ids, scores: top_scores }
+}
+
+/// Two-stage semantic search: 1-bit RaBitQ screening in RAM (`vectors.b1`, ~80 B/chunk) followed by
+/// positional `pread` Int8 exact rerank on `.bseek/vectors.i8` (never loads `vectors.i8` into RAM).
+pub fn query_semantic_rabitq_pread(
+  root: str,
+  q_vec: Vec<i64>,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans: bseek.store.span.SpanStore,
+  rq: RaBitQStore,
+  ext_filter: str,
+  limit: u32,
+) -> Vec<bseek.types.SearchHit> needs { std.sys.Fs } {
+  if q_vec.len() < vector_dims() || rq.chunk_count == 0 || limit == 0 {
+    return []
+  }
+
+  let q_norm_sq: u64 = 0
+  for v in q_vec {
+    q_norm_sq = q_norm_sq + (v * v).to_u64()
+  }
+  if q_norm_sq == 0 {
+    return []
+  }
+
+  let q4 = match prepare_rabitq_query4(q_vec) {
+    .Some(q) => q,
+    .None => return [],
+  }
+
+  let ef = bseek.search.lexical.compile_ext_filter(ext_filter)
+  let filter_buckets = bseek.search.lexical.parse_ext_buckets(ext_filter)
+  let use_mask = ef.is_active && filter_buckets.len() > 0 && bseek.search.lexical.bitmaps_populated(bitmaps)
+  let mask_words = if use_mask {
+    bseek.store.bitmap.union_buckets(bitmaps, filter_buckets)
+  } else {
+    []
+  }
+
+  let total = if rq.chunk_count.to_u64() < spans.records.len() {
+    rq.chunk_count.to_u64()
+  } else {
+    spans.records.len()
+  }
+
+  // Stage 1: Screen all live chunks using 4-bit x 1-bit RaBitQ in RAM (shortlist K = max(400, limit * 16)).
+  let shortlist_k: u64 = if (limit * 16).to_u64() > 400 { (limit * 16).to_u64() } else { 400 }
+  let cand_ids: Vec<u32> = []
+  let cand_scores: Vec<i64> = []
+
+  let cid: u64 = 0
+  while cid < total {
+    let rec = spans.records[cid]
+    if bseek.store.incremental.is_tombstone(rec) || rq.norm_sq[cid] == 0 {
+      cid = cid + 1
+      continue
+    }
+    let bucket_ok = !use_mask || bseek.store.bitmap.mask_contains(mask_words, rec.span.file_id)
+    if bucket_ok && bseek.search.lexical.file_matches_ext_filter(arena, rec.span.file_id, ef) {
+      let approx = score_rabitq_4bx1b(q4, rq, cid)
+      if approx > 0 {
+        insert_top_k_i64(mut cand_ids, mut cand_scores, cid.to_u32(), approx, shortlist_k)
+      }
+    }
+    cid = cid + 1
+  }
+
+  if cand_ids.len() == 0 {
+    return []
+  }
+
+  // Stage 2: Exact Int8 rerank via single-fd positional `pread` on `.bseek/vectors.i8`.
+  let vec_path = bseek.scanner.walk.join_path(bseek.scanner.walk.join_path(root, ".bseek"), "vectors.i8")
+  let max_keep = (limit * 4).to_u64()
+  let reranked = try {
+    rerank_candidates_pread_io(vec_path, rq.chunk_count.to_u64(), q_vec, q_norm_sq, rq, cand_ids, max_keep)?
+  } catch {
+    std.sys.IoError { .. } => RerankResult { ids: [], scores: [] },
+  }
+
+  let hits: Vec<bseek.types.SearchHit> = []
+  let best_sc: u32 = if reranked.scores.len() > 0 { reranked.scores[0] } else { 0 }
+  let i: u64 = 0
+  while i < reranked.ids.len() {
+    if best_sc > 0 && (reranked.scores[i] * 100) < (best_sc * 50) {
+      break
+    }
+    let id = reranked.ids[i]
+    let rec = spans.records[id.to_u64()]
+    let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+    let sym = bseek.store.span.chunk_symbol(spans, id)
+    let kind = bseek.extract.chunker.kind_label(rec.kind_id)
+    let end_line = rec.span.start_line + rec.span.line_count - 1
+    hits.push(bseek.types.SearchHit {
+      chunk_id: id,
+      rel_path: rel,
+      start_line: rec.span.start_line,
+      end_line: end_line,
+      kind: kind,
+      symbol: sym,
+      score_millis: reranked.scores[i],
+    })
+    i = i + 1
+  }
+  bseek.search.lexical.diversify_hits(hits, limit)
+}
+
+fn fuse_lex_and_sem_hits(
+  raw_query: str,
+  arena: bseek.store.arena.FileArena,
+  spans: bseek.store.span.SpanStore,
+  lex_hits: Vec<bseek.types.SearchHit>,
+  sem_hits: Vec<bseek.types.SearchHit>,
+  limit: u32,
+) -> Vec<bseek.types.SearchHit> {
+  if sem_hits.len() == 0 {
+    return bseek.search.lexical.diversify_hits(lex_hits, limit)
+  }
+  if lex_hits.len() == 0 {
+    return bseek.search.lexical.diversify_hits(sem_hits, limit)
+  }
+
+  let lex_ids: Vec<u32> = []
+  for h in lex_hits {
+    lex_ids.push(h.chunk_id)
+  }
+  let sem_floor: u32 = if is_identifier_query(raw_query) { 360 } else { 300 }
+  let sem_ids: Vec<u32> = []
+  for h in sem_hits {
+    if vec_has_u32(lex_ids, h.chunk_id) || h.score_millis >= sem_floor {
+      sem_ids.push(h.chunk_id)
+    }
+  }
+  if sem_ids.len() == 0 {
+    return bseek.search.lexical.diversify_hits(lex_hits, limit)
+  }
+
+  let fused_ids = bseek.search.rrf.fuse_rankings(lex_ids, sem_ids)
+  let out: Vec<bseek.types.SearchHit> = []
+  let max_rrf = bseek.search.rrf.rrf_term_score(0, 60) * 2
+  let pool_cap = limit * 3
+
+  for cid in fused_ids {
+    if out.len().to_u32() >= pool_cap {
+      break
+    }
+    if cid.to_u64() >= spans.records.len() {
+      continue
+    }
+    let rec = spans.records[cid.to_u64()]
+    let rel = bseek.store.arena.relative_path(arena, rec.span.file_id)
+    let sym = bseek.store.span.chunk_symbol(spans, cid)
+    let kind = bseek.extract.chunker.kind_label(rec.kind_id)
+    let end_line = rec.span.start_line + rec.span.line_count - 1
+
+    let rrf_raw = lookup_rrf_score(cid, lex_ids, sem_ids)
+    let scaled = if max_rrf > 0 { ((rrf_raw.to_u64() * 1000) / max_rrf.to_u64()).to_u32() } else { 1 }
+    let score_millis = if scaled == 0 { 1 } else if scaled > 1000 { 1000 } else { scaled }
+
+    out.push(bseek.types.SearchHit {
+      chunk_id: cid,
+      rel_path: rel,
+      start_line: rec.span.start_line,
+      end_line: end_line,
+      kind: kind,
+      symbol: sym,
+      score_millis: score_millis,
+    })
+  }
+  bseek.search.lexical.diversify_hits(out, limit)
+}
+
+/// Runs unified retrieval using compact in-RAM RaBitQ (`vectors.b1`) + positional `pread` Int8 rerank on `vectors.i8`.
+pub fn query_hybrid_rabitq_pread(
+  root: str,
+  raw_query: str,
+  q_vec_opt: Option<Vec<i64>>,
+  mode: str,
+  arena: bseek.store.arena.FileArena,
+  bitmaps: bseek.store.bitmap.ExtBitmaps,
+  spans: bseek.store.span.SpanStore,
+  rabitq_opt: Option<RaBitQStore>,
+  ext_filter: str,
+  limit: u32,
+) -> Vec<bseek.types.SearchHit> needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+  if mode == "lex" {
+    return bseek.search.lexical.query_lexical(raw_query, arena, bitmaps, spans, ext_filter, limit)?
+  }
+
+  let q_vec = match q_vec_opt {
+    .Some(qv) => qv,
+    .None => {
+      let trimmed = raw_query.trim().clone()
+      if trimmed.len() == 0 { [] } else { embed_signed_i8(trimmed, trimmed) }
+    },
+  }
+
+  if mode == "sem" {
+    return match rabitq_opt {
+      .Some(rq) => query_semantic_rabitq_pread(root, q_vec, arena, bitmaps, spans, rq, ext_filter, limit),
+      .None => [],
+    }
+  }
+
+  let pool_limit = limit * 2
+  let lex_hits = bseek.search.lexical.query_lexical(raw_query, arena, bitmaps, spans, ext_filter, pool_limit)?
+  let sem_hits = match rabitq_opt {
+    .Some(rq) => query_semantic_rabitq_pread(root, q_vec, arena, bitmaps, spans, rq, ext_filter, pool_limit),
+    .None => [],
+  }
+  fuse_lex_and_sem_hits(raw_query, arena, spans, lex_hits, sem_hits, limit)
+}

@@ -1,19 +1,25 @@
 namespace bseek.store.span
 
-/// Compact binary ChunkSpan store (`.bseek/chunks.bin`) and zero-duplicate disk span reader.
-/// Fixed 24-byte record tying a 16-byte ChunkSpan to its packed symbol label.
+/// Compact binary ChunkSpan store (`.bseek/chunks.bin`, BSC2) and verified positional `pread` disk span reader.
+/// Fixed 32-byte record tying a 16-byte ChunkSpan to its packed symbol label and 64-bit body integrity hash.
 @derive(Copy, Eq, Show)
 pub struct ChunkRecord {
   pub span: bseek.types.ChunkSpan,
   pub sym_offset: u32,
   pub sym_len: u16,
   pub kind_id: u16,
+  pub body_hash: u64,
 }
 
 /// In-memory mirror of `.bseek/chunks.bin`.
 pub struct SpanStore {
   pub records: Vec<ChunkRecord>,
   pub symbols: str,
+}
+
+/// File size threshold (64 KiB) above which `fetch_spans_checked` uses positional `pread` (`Fs.read_exact_at`).
+pub fn pread_threshold_bytes() -> u64 {
+  65536
 }
 
 pub fn new_span_store() -> SpanStore {
@@ -40,8 +46,25 @@ pub fn push_chunk(
     sym_offset: sym_offset,
     sym_len: sym_len,
     kind_id: kind_id,
+    body_hash: 0,
   })
   id
+}
+
+/// Records the 64-bit body integrity hash for `chunk_id` (used by positional `pread` verification).
+pub fn set_chunk_body_hash(mut store: SpanStore, chunk_id: u32, body_hash: u64) {
+  let idx = chunk_id.to_u64()
+  if idx >= store.records.len() {
+    return
+  }
+  let rec = store.records[idx]
+  store.records[idx] = ChunkRecord {
+    span: rec.span,
+    sym_offset: rec.sym_offset,
+    sym_len: rec.sym_len,
+    kind_id: rec.kind_id,
+    body_hash: body_hash,
+  }
 }
 
 /// Returns the symbol string stored for `chunk_id`.
@@ -77,14 +100,14 @@ pub fn parse_chunk_handle(raw: str) -> Option<u32> {
   .Some(acc)
 }
 
-/// Encodes `SpanStore` into `.bseek/chunks.bin` (magic "BSC1").
+/// Encodes `SpanStore` into `.bseek/chunks.bin` (magic "BSC2", 32 bytes/record with 64-bit `body_hash`).
 pub fn encode_spans(store: SpanStore) -> std.bytes.Bytes {
-  let rec_bytes = store.records.len() * 24
+  let rec_bytes = store.records.len() * 32
   let sym_len = store.symbols.len()
   let buf = std.bytes.Bytes.with_capacity(16 + rec_bytes + sym_len)
 
-  buf.push_bytes(b"BSC1")
-  buf.push_u32_le(1)
+  buf.push_bytes(b"BSC2")
+  buf.push_u32_le(2)
   buf.push_u32_le(store.records.len().to_u32())
   buf.push_u32_le(sym_len.to_u32())
 
@@ -97,21 +120,24 @@ pub fn encode_spans(store: SpanStore) -> std.bytes.Bytes {
     buf.push_u32_le(rec.sym_offset)
     buf.push_u16_le(rec.sym_len)
     buf.push_u16_le(rec.kind_id)
+    buf.push_u64_le(rec.body_hash)
   }
 
   buf.push_str(store.symbols)
   buf
 }
 
-/// Decodes `.bseek/chunks.bin` back into a `SpanStore`.
+/// Decodes `.bseek/chunks.bin` (`BSC2` v2 with `body_hash`, or legacy `BSC1` v1) back into a `SpanStore`.
 pub fn decode_spans(raw: [u8]) -> Option<SpanStore> {
   let r = std.bytes.Reader.new(raw)
   let magic = r.take(4)?
-  if magic[0] != 66 || magic[1] != 83 || magic[2] != 67 || magic[3] != 49 {
+  let is_v1 = magic[0] == 66 && magic[1] == 83 && magic[2] == 67 && magic[3] == 49
+  let is_v2 = magic[0] == 66 && magic[1] == 83 && magic[2] == 67 && magic[3] == 50
+  if !is_v1 && !is_v2 {
     return .None
   }
   let version = r.u32_le()?
-  if version != 1 {
+  if (is_v1 && version != 1) || (is_v2 && version != 2) {
     return .None
   }
   let count = r.u32_le()?.to_u64()
@@ -128,6 +154,7 @@ pub fn decode_spans(raw: [u8]) -> Option<SpanStore> {
     let sym_offset = r.u32_le()?
     let slen = r.u16_le()?
     let kind_id = r.u16_le()?
+    let bhash: u64 = if is_v2 { r.u64_le()? } else { 0 }
     records.push(ChunkRecord {
       span: bseek.types.ChunkSpan {
         file_id: file_id,
@@ -139,6 +166,7 @@ pub fn decode_spans(raw: [u8]) -> Option<SpanStore> {
       sym_offset: sym_offset,
       sym_len: slen,
       kind_id: kind_id,
+      body_hash: bhash,
     })
     i = i + 1
   }
@@ -152,12 +180,12 @@ pub fn decode_spans(raw: [u8]) -> Option<SpanStore> {
   })
 }
 
-/// Persists `.bseek/chunks.bin` inside `root/.bseek/`.
+/// Atomically persists `.bseek/chunks.bin` inside `root/.bseek/`.
 pub fn save_spans(root: str, store: SpanStore) needs { std.sys.Fs } fails { std.sys.IoError } {
   let idx_dir = bseek.scanner.walk.join_path(root, ".bseek")
   std.sys.Fs.make_dir_all(idx_dir)?
   let encoded = encode_spans(store)
-  std.sys.Fs.write(bseek.scanner.walk.join_path(idx_dir, "chunks.bin"), encoded.into_vec())?
+  std.sys.Fs.write_atomic(bseek.scanner.walk.join_path(idx_dir, "chunks.bin"), encoded.view_of())?
 }
 
 /// Loads `.bseek/chunks.bin` from `root/.bseek/` if present.
@@ -178,6 +206,37 @@ pub fn load_spans(root: str) -> Option<SpanStore> needs { std.sys.Fs } {
     return .None
   }
   decode_spans(buf.view_of())
+}
+
+fn read_range_at_io(
+  path: str,
+  offset: u64,
+  len: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+  let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+  let bytes_opt: Option<Vec<u8>> = try {
+    .Some(std.sys.Fs.read_exact_at(fd, offset, len)?)
+  } catch {
+    std.sys.IoError { .. } => .None,
+  }
+  std.sys.Fs.close_quiet(move fd)
+  bytes_opt
+}
+
+/// Reads exactly `len` bytes at `offset` via positional `pread` (`Fs.open` + `Fs.read_exact_at` + `Fs.close_quiet`).
+pub fn read_range_at(
+  path: str,
+  offset: u64,
+  len: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+  if len == 0 {
+    return .Some([])
+  }
+  try {
+    read_range_at_io(path, offset, len)?
+  } catch {
+    std.sys.IoError { .. } => .None,
+  }
 }
 
 /// Outcome of a disk-verified span fetch (`has_error` flags out-of-range, deleted, unreadable, or modified-file handles).
@@ -241,7 +300,27 @@ fn count_lines_in_range(raw: [u8], start: u64, end: u64) -> u64 {
   lines
 }
 
-/// Verifies via `Fs.stat` that `chunk_id`'s underlying file still has the indexed `size_bytes` and `mtime_unix`.
+fn count_lines_in_str(s: str) -> u64 {
+  let len = s.len()
+  if len == 0 {
+    return 0
+  }
+  let lines: u64 = 0
+  let i: u64 = 0
+  while i < len {
+    if s.byte(i) == 10 {
+      lines = lines + 1
+    }
+    i = i + 1
+  }
+  if s.byte(len - 1) != 10 {
+    lines = lines + 1
+  }
+  lines
+}
+
+/// Verifies via `Fs.stat` that `chunk_id`'s file still has the indexed `size_bytes` and nanosecond `mtime`
+/// (accepting legacy second-resolution `mtime_unix` values cleanly for backward compatibility).
 pub fn is_chunk_fresh_on_disk(
   root: str,
   arena: bseek.store.arena.FileArena,
@@ -266,20 +345,226 @@ pub fn is_chunk_fresh_on_disk(
   if st.len != node.size_bytes {
     return false
   }
-  let mtime_sec = st.modified.ns / 1000000000
-  if node.mtime_unix != 0 && mtime_sec != node.mtime_unix {
-    return false
+  if node.mtime_unix != 0 {
+    if node.mtime_unix < 100000000000 {
+      let mtime_sec = st.modified.ns / 1000000000
+      if mtime_sec != node.mtime_unix {
+        return false
+      }
+    } else if st.modified.ns != node.mtime_unix {
+      return false
+    }
   }
   true
 }
 
-/// Reads exact byte offsets from disk while verifying file `stat`, line-boundary alignment, line numbers, and symbol presence.
-pub fn fetch_spans_checked(
+struct VerifiedChunkBody {
+  ok: bool,
+  stale: bool,
+  body: str,
+  reason: str,
+}
+
+struct PreadSlice {
+  ok: bool,
+  lead_ok: bool,
+  bytes: Vec<u8>,
+}
+
+fn pread_span_with_lead_io(
+  path: str,
+  s: u64,
+  e: u64,
+) -> PreadSlice needs { std.sys.Fs } fails { std.sys.IoError } {
+  let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+  let lead_ok = if s > 0 {
+    try {
+      let lead = std.sys.Fs.read_exact_at(fd, s - 1, 1)?
+      lead.len() == 1 && lead[0] == 10
+    } catch {
+      std.sys.IoError { .. } => false,
+    }
+  } else {
+    true
+  }
+  let bytes_opt: Option<Vec<u8>> = if lead_ok {
+    try {
+      .Some(std.sys.Fs.read_exact_at(fd, s, e - s)?)
+    } catch {
+      std.sys.IoError { .. } => .None,
+    }
+  } else {
+    .None
+  }
+  std.sys.Fs.close_quiet(move fd)
+  match bytes_opt {
+    .Some(bs) => PreadSlice { ok: true, lead_ok: lead_ok, bytes: bs },
+    .None => PreadSlice { ok: false, lead_ok: lead_ok, bytes: [] },
+  }
+}
+
+fn read_verified_chunk_pread(
+  full: str,
+  rel: str,
+  node_size: u64,
+  rec: ChunkRecord,
+  sym: str,
+) -> VerifiedChunkBody needs { std.sys.Fs } {
+  let s = rec.span.start_byte.to_u64()
+  let e = rec.span.end_byte.to_u64()
+  if s >= e || e > node_size {
+    return VerifiedChunkBody {
+      ok: false,
+      stale: true,
+      body: "",
+      reason: "stale byte span — '${rel}' modified on disk",
+    }
+  }
+
+  let sliced = try {
+    pread_span_with_lead_io(full, s, e)?
+  } catch {
+    std.sys.IoError { .. } => PreadSlice { ok: false, lead_ok: true, bytes: [] },
+  }
+  if !sliced.lead_ok {
+    return VerifiedChunkBody {
+      ok: false,
+      stale: true,
+      body: "",
+      reason: "stale byte boundary — '${rel}' modified on disk",
+    }
+  }
+  if !sliced.ok || sliced.bytes.len() != (e - s) {
+    return VerifiedChunkBody {
+      ok: false,
+      stale: false,
+      body: "",
+      reason: "unreadable on disk ('${rel}')",
+    }
+  }
+  if e < node_size && sliced.bytes[sliced.bytes.len() - 1] != 10 {
+    return VerifiedChunkBody {
+      ok: false,
+      stale: true,
+      body: "",
+      reason: "stale byte boundary — '${rel}' modified on disk",
+    }
+  }
+
+  let body = std.text.from_utf8_lossy(sliced.bytes)
+  if count_lines_in_str(body) != rec.span.line_count.to_u64() {
+    return VerifiedChunkBody {
+      ok: false,
+      stale: true,
+      body: "",
+      reason: "stale line alignment — '${rel}' modified on disk",
+    }
+  }
+  if rec.body_hash != 0 && bseek.store.manifest.hash_str_64(body) != rec.body_hash {
+    return VerifiedChunkBody {
+      ok: false,
+      stale: true,
+      body: "",
+      reason: "stale span hash — '${rel}' modified in place on disk",
+    }
+  }
+  if rec.kind_id >= 1 && rec.kind_id <= 4 && !sym.ends_with("+") {
+    let bare = bare_symbol_token(sym)
+    if bare.len() >= 2 && bare != "anon" && !bseek.mcp.server.contains_ascii_ci(body, bare) {
+      return VerifiedChunkBody {
+        ok: false,
+        stale: true,
+        body: "",
+        reason: "stale declaration — '${sym}' moved or renamed in '${rel}'",
+      }
+    }
+  }
+  VerifiedChunkBody { ok: true, stale: false, body: body, reason: "" }
+}
+
+fn read_verified_chunk_whole(
+  full: str,
+  rel: str,
+  node_size: u64,
+  rec: ChunkRecord,
+  sym: str,
+) -> VerifiedChunkBody needs { std.sys.Fs } {
+  let buf = std.bytes.Bytes.new()
+  let read_ok = try {
+    std.sys.Fs.read_into(full, mut buf)?
+    true
+  } catch {
+    std.sys.IoError { .. } => false,
+  }
+  if !read_ok {
+    return VerifiedChunkBody {
+      ok: false,
+      stale: false,
+      body: "",
+      reason: "unreadable on disk ('${rel}')",
+    }
+  }
+
+  let raw = buf.view_of()
+  let s = rec.span.start_byte.to_u64()
+  let e = rec.span.end_byte.to_u64()
+  let bounds_ok = raw.len() == node_size
+    && s < e
+    && e <= raw.len()
+    && (s == 0 || raw[s - 1] == 10)
+    && (e == raw.len() || raw[e - 1] == 10)
+  if !bounds_ok {
+    return VerifiedChunkBody {
+      ok: false,
+      stale: true,
+      body: "",
+      reason: "stale byte span — '${rel}' modified on disk",
+    }
+  }
+
+  let actual_start_line = count_newlines_before(raw, s) + 1
+  let actual_line_count = count_lines_in_range(raw, s, e)
+  if actual_start_line != rec.span.start_line.to_u64() || actual_line_count != rec.span.line_count.to_u64() {
+    return VerifiedChunkBody {
+      ok: false,
+      stale: true,
+      body: "",
+      reason: "stale line alignment — '${rel}' modified on disk",
+    }
+  }
+
+  let body = std.text.from_utf8_lossy(raw[s..e])
+  if rec.body_hash != 0 && bseek.store.manifest.hash_str_64(body) != rec.body_hash {
+    return VerifiedChunkBody {
+      ok: false,
+      stale: true,
+      body: "",
+      reason: "stale span hash — '${rel}' modified in place on disk",
+    }
+  }
+  if rec.kind_id >= 1 && rec.kind_id <= 4 && !sym.ends_with("+") {
+    let bare = bare_symbol_token(sym)
+    if bare.len() >= 2 && bare != "anon" && !bseek.mcp.server.contains_ascii_ci(body, bare) {
+      return VerifiedChunkBody {
+        ok: false,
+        stale: true,
+        body: "",
+        reason: "stale declaration — '${sym}' moved or renamed in '${rel}'",
+      }
+    }
+  }
+  VerifiedChunkBody { ok: true, stale: false, body: body, reason: "" }
+}
+
+/// Reads exact byte offsets using positional `pread` for files > `pread_threshold_bytes()` (or when `force_pread` is true)
+/// and whole-file prefix verification for small files, verifying `stat`, boundaries, `body_hash`, and symbol presence.
+pub fn fetch_spans_with_mode(
   root: str,
   arena: bseek.store.arena.FileArena,
   store: SpanStore,
   chunk_ids: Vec<u32>,
   max_tokens: u32,
+  force_pread: bool,
 ) -> SpanFetchResult needs { std.sys.Fs } {
   let out = ""
   let has_error = false
@@ -319,53 +604,20 @@ pub fn fetch_spans_checked(
       continue
     }
 
-    let buf = std.bytes.Bytes.new()
-    let read_ok = try {
-      std.sys.Fs.read_into(full, mut buf)?
-      true
-    } catch {
-      std.sys.IoError { .. } => false,
+    let use_pread = force_pread || node.size_bytes > pread_threshold_bytes()
+    let verified = if use_pread {
+      read_verified_chunk_pread(full, rel, node.size_bytes, rec, sym)
+    } else {
+      read_verified_chunk_whole(full, rel, node.size_bytes, rec, sym)
     }
-    if !read_ok {
-      out.push("# c${cid}: unreadable on disk ('${rel}')\n")
+
+    if !verified.ok {
+      out.push("# c${cid}: ${verified.reason}\n")
       has_error = true
-      continue
-    }
-
-    let raw = buf.view_of()
-    let s = rec.span.start_byte.to_u64()
-    let e = rec.span.end_byte.to_u64()
-    let bounds_ok = raw.len() == node.size_bytes
-      && s < e
-      && e <= raw.len()
-      && (s == 0 || raw[s - 1] == 10)
-      && (e == raw.len() || raw[e - 1] == 10)
-
-    if !bounds_ok {
-      out.push("# c${cid}: stale byte span — '${rel}' modified on disk\n")
-      has_error = true
-      push_unique_fid(mut stale_files, fid)
-      continue
-    }
-
-    let actual_start_line = count_newlines_before(raw, s) + 1
-    let actual_line_count = count_lines_in_range(raw, s, e)
-    if actual_start_line != rec.span.start_line.to_u64() || actual_line_count != rec.span.line_count.to_u64() {
-      out.push("# c${cid}: stale line alignment — '${rel}' modified on disk\n")
-      has_error = true
-      push_unique_fid(mut stale_files, fid)
-      continue
-    }
-
-    let body = std.text.from_utf8_lossy(raw[s..e])
-    if rec.kind_id >= 1 && rec.kind_id <= 4 && !sym.ends_with("+") {
-      let bare = bare_symbol_token(sym)
-      if bare.len() >= 2 && bare != "anon" && !bseek.mcp.server.contains_ascii_ci(body, bare) {
-        out.push("# c${cid}: stale declaration — '${sym}' moved or renamed in '${rel}'\n")
-        has_error = true
+      if verified.stale {
         push_unique_fid(mut stale_files, fid)
-        continue
       }
+      continue
     }
 
     let header = "--- c${cid}|${rel}:${rec.span.start_line}-${end_line}|${kind}|${sym} ---\n"
@@ -375,7 +627,7 @@ pub fn fetch_spans_checked(
     }
     out.push(header)
 
-    let numbered = prefix_line_numbers(body, rec.span.start_line, max_tokens - bseek.store.toon.estimate_tokens(out))
+    let numbered = prefix_line_numbers(verified.body, rec.span.start_line, max_tokens - bseek.store.toon.estimate_tokens(out))
     out.push(numbered)
     ok_chunks.push(cid)
   }
@@ -386,6 +638,17 @@ pub fn fetch_spans_checked(
     stale_files: stale_files,
     ok_chunks: ok_chunks,
   }
+}
+
+/// Reads exact byte offsets from disk using automatic hybrid `pread` (> 64 KiB) + full verification.
+pub fn fetch_spans_checked(
+  root: str,
+  arena: bseek.store.arena.FileArena,
+  store: SpanStore,
+  chunk_ids: Vec<u32>,
+  max_tokens: u32,
+) -> SpanFetchResult needs { std.sys.Fs } {
+  fetch_spans_with_mode(root, arena, store, chunk_ids, max_tokens, false)
 }
 
 /// Reads exact byte offsets for one or more chunk IDs directly from disk, formatted with line numbers.

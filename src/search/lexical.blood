@@ -532,6 +532,7 @@ pub fn index_workspace_lexical(
         }
         for ch in chunks {
           let chunk_id = bseek.store.span.push_chunk(mut store, ch.span, ch.kind_id, ch.symbol)
+          bseek.store.span.set_chunk_body_hash(mut store, chunk_id, bseek.store.manifest.hash_str_64(ch.body))
           pending.push(PendingFtsRow {
             rowid: (chunk_id + 1).to_i64(),
             symbol: ch.symbol.clone(),

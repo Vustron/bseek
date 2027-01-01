@@ -206,6 +206,7 @@ pub fn patch_workspace_in_db(
               sym_offset: rec.sym_offset,
               sym_len: rec.sym_len,
               kind_id: rec.kind_id,
+              body_hash: rec.body_hash,
             }
           }
         },
@@ -215,6 +216,7 @@ pub fn patch_workspace_in_db(
             sym_offset: 0,
             sym_len: 0,
             kind_id: tombstone_kind(),
+            body_hash: 0,
           }
           if old_cid < vectors.chunk_count.to_u64() {
             bseek.search.vector.zero_vector_at(mut vectors, old_cid)
@@ -288,6 +290,7 @@ pub fn patch_workspace_in_db(
           }
           for ch in chunks {
             let chunk_id = bseek.store.span.push_chunk(mut spans, ch.span, ch.kind_id, ch.symbol)
+            bseek.store.span.set_chunk_body_hash(mut spans, chunk_id, bseek.store.manifest.hash_str_64(ch.body))
             pending_fts.push(bseek.search.lexical.PendingFtsRow {
               rowid: (chunk_id + 1).to_i64(),
               symbol: ch.symbol.clone(),
@@ -369,6 +372,15 @@ pub fn sync_workspace_in_db(
             match bseek.store.span.load_spans(root) {
               .Some(prev_s) => {
                 if bseek.search.vector.vectors_file_matches_count(root, prev_s.records.len()) {
+                  if !bseek.search.vector.rabitq_file_matches_count(root, prev_s.records.len()) {
+                    match bseek.search.vector.load_vectors(root) {
+                      .Some(prev_v) => {
+                        let rq = bseek.search.vector.build_rabitq_from_vectors(prev_v)
+                        bseek.search.vector.save_rabitq(root, rq)?
+                      },
+                      .None => {},
+                    }
+                  }
                   let prev_stats = chunk_stats(prev_s)
                   return SyncReport {
                     mode: "clean",

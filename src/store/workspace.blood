@@ -1,0 +1,388 @@
+namespace bseek.store.workspace
+
+/// Multi-repo federated workspace registry (`.bseek-workspace.json`) with scoped chunk handles (`alias:c42`).
+/// Single repository entry inside a multi-repo workspace.
+pub struct WorkspaceRepo {
+  pub name: str,
+  pub path: str,
+}
+
+/// Federated workspace configuration listing independent per-repo `.bseek/` shards.
+pub struct WorkspaceConfig {
+  pub repos: Vec<WorkspaceRepo>,
+}
+
+/// Parsed chunk handle supporting both single-repo (`c42`) and multi-repo (`ppl:c42`) forms.
+pub struct ScopedHandle {
+  pub repo: str,
+  pub chunk_id: u32,
+}
+
+fn clone_repo(r: WorkspaceRepo) -> WorkspaceRepo {
+  WorkspaceRepo {
+    name: r.name.clone(),
+    path: r.path.clone(),
+  }
+}
+
+/// Parses `"ppl:c920"` -> `{repo: "ppl", chunk_id: 920}` or `"c920"` -> `{repo: "", chunk_id: 920}`.
+pub fn parse_scoped_handle(raw: str) -> Option<ScopedHandle> {
+  let s = raw.trim()
+  let len = s.len()
+  if len == 0 {
+    return .None
+  }
+  let colon_pos: Option<u64> = .None
+  let i: u64 = 0
+  while i < len {
+    if s.byte(i) == 58 {
+      colon_pos = .Some(i)
+      break
+    }
+    i = i + 1
+  }
+
+  match colon_pos {
+    .Some(cp) => {
+      if cp == 0 || (cp + 1) >= len {
+        return .None
+      }
+      let repo = s[0..cp].trim().clone()
+      let rest = s[(cp + 1)..len].trim().clone()
+      if repo.len() == 0 {
+        return .None
+      }
+      match bseek.store.span.parse_chunk_handle(rest) {
+        .Some(cid) => .Some(ScopedHandle { repo: repo, chunk_id: cid }),
+        .None => .None,
+      }
+    },
+    .None => match bseek.store.span.parse_chunk_handle(s) {
+      .Some(cid) => .Some(ScopedHandle { repo: "", chunk_id: cid }),
+      .None => .None,
+    },
+  }
+}
+
+/// Parses a CLI repo registration argument `"alias=path/to/repo"` into `Option<WorkspaceRepo>`.
+pub fn parse_repo_spec_arg(arg: str) -> Option<WorkspaceRepo> {
+  let s = arg.trim()
+  let len = s.len()
+  let eq_pos: Option<u64> = .None
+  let i: u64 = 0
+  while i < len {
+    if s.byte(i) == 61 {
+      eq_pos = .Some(i)
+      break
+    }
+    i = i + 1
+  }
+  match eq_pos {
+    .Some(ep) => {
+      if ep == 0 || (ep + 1) >= len {
+        return .None
+      }
+      let name = s[0..ep].trim().clone()
+      let path = s[(ep + 1)..len].trim().clone()
+      if name.len() == 0 || path.len() == 0 {
+        return .None
+      }
+      .Some(WorkspaceRepo { name: name, path: path })
+    },
+    .None => .None,
+  }
+}
+
+/// Resolves a repository alias inside `cfg` to its filesystem root path.
+pub fn resolve_repo_path(cfg: WorkspaceConfig, alias: str) -> Option<str> {
+  let low_alias = bseek.scanner.walk.lower_ascii_str(alias.trim())
+  for r in cfg.repos {
+    if bseek.scanner.walk.lower_ascii_str(r.name) == low_alias {
+      return .Some(r.path.clone())
+    }
+  }
+  .None
+}
+
+/// Filters `cfg.repos` by optional comma-separated `repo_filter` (empty returns all repos).
+pub fn filter_workspace_repos(cfg: WorkspaceConfig, repo_filter: str) -> Vec<WorkspaceRepo> {
+  let trimmed = repo_filter.trim()
+  let out: Vec<WorkspaceRepo> = []
+  if trimmed.len() == 0 {
+    for r in cfg.repos {
+      out.push(clone_repo(r))
+    }
+    return out
+  }
+
+  let wanted: Vec<str> = []
+  let len = trimmed.len()
+  let start: u64 = 0
+  let i: u64 = 0
+  while i <= len {
+    let at_end = i == len
+    if at_end || trimmed.byte(i) == 44 {
+      let tok = bseek.scanner.walk.lower_ascii_str(trimmed[start..i].trim())
+      if tok.len() > 0 {
+        wanted.push(tok)
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+
+  for r in cfg.repos {
+    let low_name = bseek.scanner.walk.lower_ascii_str(r.name)
+    let keep = for w in wanted {
+      if w == low_name {
+        break true
+      }
+    } else {
+      false
+    }
+    if keep {
+      out.push(clone_repo(r))
+    }
+  }
+  out
+}
+
+/// Encodes `WorkspaceConfig` as clean JSON for `.bseek-workspace.json`.
+pub fn encode_workspace_json(cfg: WorkspaceConfig) -> str {
+  let out = "{\n  \"repos\": [\n"
+  let i: u64 = 0
+  while i < cfg.repos.len() {
+    let r = cfg.repos[i]
+    let jname = bseek.mcp.jsonrpc.json_string(r.name)
+    let jpath = bseek.mcp.jsonrpc.json_string(r.path)
+    out.push("    { \"name\": ${jname}, \"path\": ${jpath} }")
+    if (i + 1) < cfg.repos.len() {
+      out.push(",")
+    }
+    out.push("\n")
+    i = i + 1
+  }
+  out.push("  ]\n}\n")
+  out
+}
+
+fn push_repo_from_json_obj(mut repos: Vec<WorkspaceRepo>, obj: str) {
+  match bseek.mcp.jsonrpc.get_str_field(obj, "name") {
+    .Some(name) => match bseek.mcp.jsonrpc.get_str_field(obj, "path") {
+      .Some(path) => {
+        if name.trim().len() > 0 && path.trim().len() > 0 {
+          repos.push(WorkspaceRepo {
+            name: name.trim().clone(),
+            path: path.trim().clone(),
+          })
+        }
+      },
+      .None => {},
+    },
+    .None => {},
+  }
+}
+
+/// Parses `.bseek-workspace.json` (`{"repos":[{"name":"...","path":"..."}]}`) without external dependencies.
+pub fn parse_workspace_json(raw: str) -> Option<WorkspaceConfig> {
+  let arr_raw = match bseek.mcp.jsonrpc.get_raw_field(raw, "repos") {
+    .Some(r) => r,
+    .None => return .None,
+  }
+  let repos: Vec<WorkspaceRepo> = []
+  let len = arr_raw.len()
+  let i: u64 = 0
+  let in_str = false
+  let esc = false
+  let depth: u32 = 0
+  let obj_start: u64 = 0
+
+  while i < len {
+    let b = arr_raw.byte(i)
+    if in_str {
+      if esc {
+        esc = false
+      } else if b == 92 {
+        esc = true
+      } else if b == 34 {
+        in_str = false
+      }
+    } else if b == 34 {
+      in_str = true
+    } else if b == 123 {
+      if depth == 0 {
+        obj_start = i
+      }
+      depth = depth + 1
+    } else if b == 125 && depth > 0 {
+      depth = depth - 1
+      if depth == 0 {
+        let obj = arr_raw[obj_start..(i + 1)]
+        push_repo_from_json_obj(mut repos, obj)
+      }
+    }
+    i = i + 1
+  }
+
+  if repos.len() == 0 {
+    return .None
+  }
+  .Some(WorkspaceConfig { repos: repos })
+}
+
+/// Atomically writes `<root>/.bseek-workspace.json`.
+pub fn save_workspace_config(root: str, cfg: WorkspaceConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+  std.sys.Fs.make_dir_all(root)?
+  let json = encode_workspace_json(cfg)
+  let buf = std.bytes.Bytes.with_capacity(json.len())
+  buf.push_str(json)
+  let path = bseek.scanner.walk.join_path(root, ".bseek-workspace.json")
+  std.sys.Fs.write_atomic(path, buf.view_of())?
+}
+
+/// Loads `<root>/.bseek-workspace.json` when present; returns `.None` for normal single-repo roots.
+pub fn load_workspace_config(root: str) -> Option<WorkspaceConfig> needs { std.sys.Fs } {
+  let path = bseek.scanner.walk.join_path(root, ".bseek-workspace.json")
+  let exists = std.sys.Fs.exists(path) ?? false
+  if !exists {
+    return .None
+  }
+  let buf = std.bytes.Bytes.new()
+  let ok = try {
+    std.sys.Fs.read_into(path, mut buf)?
+    true
+  } catch {
+    std.sys.IoError { .. } => false,
+  }
+  if !ok {
+    return .None
+  }
+  parse_workspace_json(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+/// Prefixes TOON rows from a single-repo tool output (`c42|...` or `-|...`) with a repo alias (`alias:c42|...`)
+/// while stripping the single-repo header lines (`root:` and `cols:`).
+pub fn scope_toon_rows(repo_name: str, single_repo_toon: str, prefix_handle: bool) -> str {
+  let out = ""
+  let len = single_repo_toon.len()
+  let pos: u64 = 0
+  while pos < len {
+    let end = pos
+    while end < len && single_repo_toon.byte(end) != 10 {
+      end = end + 1
+    }
+    let line = single_repo_toon[pos..end]
+    if line.len() > 0
+      && !line.starts_with("root:")
+      && !line.starts_with("cols:")
+      && !line.starts_with("# no ")
+      && !line.starts_with("# 0 ") {
+      if line.starts_with("#") {
+        out.push("# [${repo_name}] ")
+        out.push(line[1..line.len()].trim())
+        out.push("\n")
+      } else if prefix_handle {
+        out.push("${repo_name}:")
+        out.push(line)
+        out.push("\n")
+      } else {
+        out.push("[${repo_name}] ")
+        out.push(line)
+        out.push("\n")
+      }
+    }
+    pos = if end < len { end + 1 } else { len }
+  }
+  out
+}
+
+/// Multi-repo search hit carrying its source shard alias alongside the underlying `SearchHit`.
+pub struct FederatedHit {
+  pub repo: str,
+  pub hit: bseek.types.SearchHit,
+}
+
+/// Appends single-repo search hits into `merged` tagged with `repo_name`.
+fn make_federated_hit(repo_name: str, h: bseek.types.SearchHit) -> FederatedHit {
+  FederatedHit {
+    repo: repo_name.clone(),
+    hit: bseek.types.SearchHit {
+      chunk_id: h.chunk_id,
+      rel_path: h.rel_path.clone(),
+      start_line: h.start_line,
+      end_line: h.end_line,
+      kind: h.kind.clone(),
+      symbol: h.symbol.clone(),
+      score_millis: h.score_millis,
+    },
+  }
+}
+
+pub fn append_federated_hits(
+  mut merged: Vec<FederatedHit>,
+  repo_name: str,
+  sub_hits: Vec<bseek.types.SearchHit>,
+) {
+  for h in sub_hits {
+    merged.push(make_federated_hit(repo_name, h))
+  }
+}
+
+/// Formats merged multi-repo hits sorted descending by `score_millis` with scoped handles (`repo:cN`).
+pub fn format_federated_hits_toon(
+  ws_root: str,
+  items: Vec<FederatedHit>,
+  limit: u32,
+  max_tokens: u32,
+) -> str {
+  let n = items.len()
+  let order: Vec<u64> = []
+  let oi: u64 = 0
+  while oi < n {
+    order.push(oi)
+    oi = oi + 1
+  }
+
+  let want = if limit.to_u64() < n { limit.to_u64() } else { n }
+
+  // Selection-sort top `want` index slots descending by score_millis (zero non-Copy moves).
+  let i: u64 = 0
+  while i < want {
+    let best = i
+    let j = i + 1
+    while j < n {
+      if items[order[j]].hit.score_millis > items[order[best]].hit.score_millis {
+        best = j
+      }
+      j = j + 1
+    }
+    if best != i {
+      let tmp = order[i]
+      order[i] = order[best]
+      order[best] = tmp
+    }
+    i = i + 1
+  }
+
+  let out = "workspace: ${ws_root}\ncols: id|repo:rel_path:lines|kind|symbol|score\n"
+  let out_tokens = bseek.store.toon.estimate_tokens(out)
+  let omitted: u32 = 0
+  let k: u64 = 0
+  while k < want {
+    let it = items[order[k]]
+    let row = "${it.repo}:c${it.hit.chunk_id}|${it.repo}:${it.hit.rel_path}:${it.hit.start_line}-${it.hit.end_line}|${it.hit.kind}|${it.hit.symbol}|${it.hit.score_millis}\n"
+    let rt = bseek.store.toon.estimate_tokens(row)
+    if out_tokens + rt > max_tokens {
+      omitted = omitted + 1
+    } else {
+      out.push(row)
+      out_tokens = out_tokens + rt
+    }
+    k = k + 1
+  }
+
+  if omitted > 0 {
+    out.push("# +${omitted} more hits omitted by token_budget=${max_tokens}\n")
+  }
+  out
+}
