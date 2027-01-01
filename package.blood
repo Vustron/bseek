@@ -1,0 +1,14 @@
+Package {
+  name: "bseek"
+  entry: "bseek.main"
+  caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Db, .Scheduler, .Random]
+  test_caps: [.Fs, .Env, .Stdio, .Clock, .Db, .Scheduler]
+    deps: [
+    Dep { name: "mcp", source: .Blood }
+    Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    Dep { name: "regex", source: .Blood }
+    Dep { name: "syntax", source: .Blood }
+  ]
+}

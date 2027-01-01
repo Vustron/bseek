@@ -1,0 +1,69 @@
+namespace bseek.search.rrf
+
+/// Reciprocal Rank Fusion (RRF) for merging BM25 and quantized vector candidate lists.
+/// Computes `100000 / (k + rank)` in fixed-point integers to avoid float drift.
+pub fn rrf_term_score(rank_zero_based: u32, k: u32) -> u32 {
+  100000 / (k + rank_zero_based + 1)
+}
+
+/// Merges two ranked chunk-ID lists using RRF with standard `k = 60`.
+pub fn fuse_rankings(lexical_ids: Vec<u32>, semantic_ids: Vec<u32>) -> Vec<u32> {
+  let k: u32 = 60
+  let ids: Vec<u32> = []
+  let scores: Vec<u32> = []
+
+  let r_lex: u32 = 0
+  for id in lexical_ids {
+    upsert_score(mut ids, mut scores, id, rrf_term_score(r_lex, k))
+    r_lex = r_lex + 1
+  }
+
+  let r_sem: u32 = 0
+  for id in semantic_ids {
+    upsert_score(mut ids, mut scores, id, rrf_term_score(r_sem, k))
+    r_sem = r_sem + 1
+  }
+
+  // Simple in-place selection sort for top-k candidate lists (typically <= 100 items)
+  let i: u64 = 0
+  while i < ids.len() {
+    let best = i
+    let j = i + 1
+    while j < ids.len() {
+      if scores[j] > scores[best] {
+        best = j
+      }
+      j = j + 1
+    }
+    if best != i {
+      let tmp_id = ids[i]
+      ids[i] = ids[best]
+      ids[best] = tmp_id
+
+      let tmp_sc = scores[i]
+      scores[i] = scores[best]
+      scores[best] = tmp_sc
+    }
+    i = i + 1
+  }
+  ids
+}
+
+fn upsert_score(mut ids: Vec<u32>, mut scores: Vec<u32>, target_id: u32, delta: u32) {
+  let idx: u64 = 0
+  while idx < ids.len() {
+    if ids[idx] == target_id {
+      scores[idx] = scores[idx] + delta
+      return
+    }
+    idx = idx + 1
+  }
+  ids.push(target_id)
+  scores.push(delta)
+}
+
+test "rrf boosts chunk appearing in both lexical and semantic rankings" {
+  // Chunk 42 ranks #2 in both lists; chunks 10 and 99 appear in only one list each.
+  let fused = fuse_rankings([10, 42, 77], [99, 42, 88])
+  assert fused[0] == 42
+}

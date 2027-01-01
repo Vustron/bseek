@@ -1,0 +1,5 @@
+/// Pins the Blood compiler toolchain for reproducible builds across machines.
+Workspace {
+  toolchain: "0.0.29"
+  members: ["."]
+}

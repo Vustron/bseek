@@ -1,0 +1,42 @@
+namespace bseek.types
+
+/// Sentinel parent index for the root directory node.
+pub fn root_parent() -> u32 {
+  4294967295
+}
+
+/// Compact 36-byte metadata record stored contiguously in `.bseek/meta.mmap`.
+/// Never duplicates full directory prefixes; reconstructs paths via `parent_idx`.
+@derive(Eq, Show, Copy)
+pub struct FileNode {
+  pub parent_idx: u32,
+  pub name_offset: u32,
+  pub name_len: u16,
+  pub ext_id: u16,
+  pub flags: u32,
+  pub size_bytes: u64,
+  pub mtime_unix: i64,
+}
+
+/// Compact 16-byte AST/document byte span stored in `.bseek/chunks.mmap`.
+/// Source text stays on disk and is read on demand via `pread` offsets.
+@derive(Eq, Show, Copy)
+pub struct ChunkSpan {
+  pub file_id: u32,
+  pub start_byte: u32,
+  pub end_byte: u32,
+  pub start_line: u16,
+  pub line_count: u16,
+}
+
+/// Ranked search hit produced by lexical BM25, quantized vectors, or RRF fusion.
+@derive(Eq, Show)
+pub struct SearchHit {
+  pub chunk_id: u32,
+  pub rel_path: str,
+  pub start_line: u16,
+  pub end_line: u16,
+  pub kind: str,
+  pub symbol: str,
+  pub score_millis: u32,
+}

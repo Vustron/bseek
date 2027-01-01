@@ -1,0 +1,56 @@
+namespace bseek.scanner.walk
+
+/// Tier-0 filesystem crawler with ignored-directory pruning.
+/// Returns true for cache/build directories that should be skipped during default scans.
+pub fn should_skip_dir(name: str) -> bool {
+  match name {
+    ".git" | ".blood" | ".bseek" | "node_modules" | "target" => true,
+    _ => false,
+  }
+}
+
+/// Maps common file extensions to compact `u16` bitmap bucket IDs.
+pub fn classify_ext(name: str) -> u16 {
+  // Bucket 1: Blood, 2: Rust/Systems, 3: Web/TS, 4: Markdown/Docs, 5: Config/SQL, 0: Other
+  if name.ends_with(".blood") { return 1 }
+  if name.ends_with(".rs") || name.ends_with(".c") || name.ends_with(".zig") { return 2 }
+  if name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".js") { return 3 }
+  if name.ends_with(".md") || name.ends_with(".pdf") || name.ends_with(".txt") { return 4 }
+  if name.ends_with(".sql") || name.ends_with(".toml") || name.ends_with(".json") { return 5 }
+  0
+}
+
+/// Scans a single directory level using Blood's injected `std.sys.Fs` capability.
+/// Only regular files are indexed; directories are left for a deeper pass.
+pub fn scan_flat_dir(root: str) -> bseek.store.arena.FileArena needs { std.sys.Fs } fails { std.sys.IoError } {
+  let arena = bseek.store.arena.new_arena(root)
+  let entries = std.sys.Fs.list(root)?
+
+  for entry in entries {
+    if entry.kind is .File && !should_skip_dir(entry.name) {
+      let full_path = "$root/${entry.name}"
+      let raw = std.sys.Fs.read(full_path) ?? []
+      let ext_id = classify_ext(entry.name)
+      let _ = bseek.store.arena.push_node(
+        mut arena,
+        bseek.types.root_parent(),
+        entry.name,
+        ext_id,
+        false,
+        raw.len(),
+        0,
+      )
+    }
+  }
+  arena
+}
+
+test "scanner indexes files in MemFs and skips .blood cache" {
+  provide { std.sys.MemFs } {
+    std.sys.Fs.make_dir_all("workspace/.blood")?
+    std.sys.write_text("workspace/main.blood", "namespace app\n")?
+    std.sys.write_text("workspace/README.md", "# bseek\n")?
+    let arena = scan_flat_dir("workspace")?
+    assert arena.nodes.len() == 2
+  }
+}

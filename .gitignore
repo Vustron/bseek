@@ -1,0 +1,22 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bseek
+
+# Blood local definition store & build artifacts
+.blood/
+bseek
+dist/
+
+# bseek local index cache
+.bseek/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp

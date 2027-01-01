@@ -1,0 +1,94 @@
+namespace bseek.store.arena
+
+/// In-memory representation of `.bseek/meta.mmap` + `.bseek/names.zst`.
+pub struct FileArena {
+  pub root_path: str,
+  pub nodes: Vec<bseek.types.FileNode>,
+  pub names: str,
+  pub total_bytes: u64,
+}
+
+/// Creates an empty arena rooted at `root_path`.
+pub fn new_arena(root_path: str) -> FileArena {
+  FileArena {
+    root_path: root_path.clone(),
+    nodes: [],
+    names: "",
+    total_bytes: 0,
+  }
+}
+
+/// Appends a file or directory node into the contiguous arena and returns its `u32` ID.
+pub fn push_node(
+  mut arena: FileArena,
+  parent_idx: u32,
+  name: str,
+  ext_id: u16,
+  is_dir: bool,
+  size_bytes: u64,
+  mtime_unix: i64,
+) -> u32 {
+  let offset = arena.names.len().to_u32()
+  let nlen = name.len().to_u16()
+  arena.names.push(name)
+
+  let flags: u32 = if is_dir { 1 } else { 0 }
+  let id = arena.nodes.len().to_u32()
+
+  arena.nodes.push(bseek.types.FileNode {
+    parent_idx: parent_idx,
+    name_offset: offset,
+    name_len: nlen,
+    ext_id: ext_id,
+    flags: flags,
+    size_bytes: size_bytes,
+    mtime_unix: mtime_unix,
+  })
+
+  if !is_dir {
+    arena.total_bytes = arena.total_bytes + size_bytes
+  }
+  id
+}
+
+/// Slices a single node's base filename out of the packed string pool.
+pub fn node_name(arena: FileArena, idx: u32) -> str {
+  let node = arena.nodes[idx.to_u64()]
+  let start = node.name_offset.to_u64()
+  let end = start + node.name_len.to_u64()
+  arena.names[start..end].clone()
+}
+
+/// Reconstructs the path relative to `arena.root_path` by walking `parent_idx` links.
+pub fn relative_path(arena: FileArena, idx: u32) -> str {
+  let parts: Vec<str> = []
+  let cur = idx
+  let sentinel = bseek.types.root_parent()
+
+  while cur != sentinel {
+    parts.push(node_name(arena, cur))
+    cur = arena.nodes[cur.to_u64()].parent_idx
+  }
+
+  let out = ""
+  let i = parts.len()
+  while i > 0 {
+    i = i - 1
+    if out.len() > 0 {
+      out.push("/")
+    }
+    out.push(parts[i])
+  }
+  out
+}
+
+test "arena packs names and reconstructs nested paths" {
+  let arena = new_arena("/workspace")
+  let src_id = push_node(mut arena, bseek.types.root_parent(), "src", 0, true, 0, 1700000000)
+  let auth_id = push_node(mut arena, src_id, "auth", 0, true, 0, 1700000000)
+  let file_id = push_node(mut arena, auth_id, "jwt.blood", 1, false, 4096, 1700000050)
+
+  assert arena.nodes.len() == 3
+  assert arena.total_bytes == 4096
+  assert relative_path(arena, file_id) == "src/auth/jwt.blood"
+}

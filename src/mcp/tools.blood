@@ -1,0 +1,27 @@
+namespace bseek.mcp.tools
+
+/// Token-lean MCP tool registry and contentless FTS5 schema bootstrap for bseek.
+/// Contentless SQLite FTS5 DDL for `pkg/bsqlite` — stores zero duplicate file text.
+pub fn contentless_fts5_ddl() -> str {
+  """
+  CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    symbol,
+    body,
+    content='',
+    contentless_delete=1,
+    tokenize='unicode61 tokenchars ''_'''
+  );
+  """
+}
+
+/// Canonical MCP tool names exposed to LLM agents.
+pub fn tool_names() -> Vec<str> {
+  ["bseek_tree", "bseek_query", "bseek_span", "bseek_symbol"]
+}
+
+test "exposes four progressive-disclosure mcp tools" {
+  let names = tool_names()
+  assert names.len() == 4
+  assert names[0] == "bseek_tree"
+  assert names[1] == "bseek_query"
+}

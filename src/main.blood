@@ -1,0 +1,95 @@
+namespace bseek
+
+/// CLI entrypoint for bseek: scan, tree, hybrid query, span fetch, and MCP server.
+@derive(cli.Command)
+pub struct CliArgs {
+  @cli.Command(short: "m", help: "Mode: scan | tree | q | span | mcp", default: "tree")
+  mode: str,
+
+  @cli.Command(short: "p", help: "Target workspace or drive path", default: ".")
+  path: str,
+
+  @cli.Command(short: "t", help: "Max token budget for TOON output", default: "650")
+  max_tokens: u32,
+
+  @cli.Command(positional: true, help: "Search query or chunk IDs")
+  terms: Vec<str>,
+}
+
+pub fn run(args: CliArgs) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+  match args.mode {
+    "scan" => {
+      let arena = bseek.scanner.walk.scan_flat_dir(args.path)?
+      std.sys.Stdio.write_out(
+        "root: ${arena.root_path} (${arena.nodes.len()} files, ${arena.total_bytes} bytes)\n"
+      )?
+    },
+    "tree" => {
+      let arena = bseek.scanner.walk.scan_flat_dir(args.path)?
+      std.sys.Stdio.write_out(
+        "root: ${arena.root_path} (${arena.nodes.len()} files, ${arena.total_bytes} bytes)\n"
+      )?
+      for i in 0..arena.nodes.len() {
+        let rel = bseek.store.arena.relative_path(arena, i.to_u32())
+        std.sys.Stdio.write_out("$rel\t${arena.nodes[i].size_bytes}\n")?
+      }
+    },
+    "q" => {
+      let lexical_ids = chunk_ids_from_terms(args.terms)
+      // No semantic index exists yet, so the semantic ranking is empty until Tier 2 is built.
+      let semantic_ids: Vec<u32> = []
+      let _fused = bseek.search.rrf.fuse_rankings(lexical_ids, semantic_ids)
+      let empty_hits: Vec<bseek.types.SearchHit> = []
+      let toon = bseek.store.toon.format_hits_toon(args.path, empty_hits, [], args.max_tokens)
+      std.sys.Stdio.write_out(toon)?
+    },
+    "mcp" => {
+      let tools = std.text.join(bseek.mcp.tools.tool_names(), ", ")
+      std.sys.Stdio.write_out("bseek mcp: ready to bind pkg/mcp stdio/http transport; tools: $tools\n")?
+    },
+    _ => {
+      std.sys.Stdio.write_out("unknown mode '${args.mode}' (expected: scan | tree | q | span | mcp)\n")?
+    },
+  }
+}
+
+/// Collects the positional terms that are chunk IDs; other terms are query words, not IDs.
+fn chunk_ids_from_terms(terms: Vec<str>) -> Vec<u32> {
+  let ids: Vec<u32> = []
+  for term in terms {
+    let parsed: Option<u32> = try std.num.parse_u32(term)
+    if parsed is .Some(id) {
+      ids.push(id)
+    }
+  }
+  ids
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+  try {
+    let parsed = cli.parse<CliArgs>(std.os.args())?
+    run(parsed)?
+    0
+  } catch {
+    std.sys.IoError { .. } => 1,
+    u => cli.report(u),
+  }
+}
+
+test "cli parses mode, path, token budget, and query terms" {
+  let argv: Vec<str> = ["-m", "q", "-p", "/repo", "-t", "500", "verify_token"]
+  let parsed = cli.parse<CliArgs>(argv)?
+  assert parsed.mode == "q"
+  assert parsed.path == "/repo"
+  assert parsed.max_tokens == 500
+  assert parsed.terms.len() == 1
+  assert parsed.terms[0] == "verify_token"
+}
+
+test "chunk ids come only from numeric terms" {
+  let terms: Vec<str> = ["91", "verify_token", "94", ""]
+  let ids = chunk_ids_from_terms(terms)
+  assert ids.len() == 2
+  assert ids[0] == 91
+  assert ids[1] == 94
+}

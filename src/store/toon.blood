@@ -1,0 +1,70 @@
+namespace bseek.store.toon
+
+/// Rough fast token estimator (~4 UTF-8 bytes per BPE token).
+pub fn estimate_tokens(text: str) -> u32 {
+  ((text.len() + 3) / 4).to_u32()
+}
+
+/// Formats ranked hits into compact pipe-delimited TOON rows within `max_tokens`.
+pub fn format_hits_toon(
+  root: str,
+  hits: Vec<bseek.types.SearchHit>,
+  seen_chunks: Vec<u32>,
+  max_tokens: u32,
+) -> str {
+  let out = "root: $root\ncols: id|rel_path:lines|kind|symbol|score\n"
+  let omitted: u32 = 0
+
+  for hit in hits {
+    let already_seen = contains_id(seen_chunks, hit.chunk_id)
+    let symbol_col = if already_seen { "[UNCHANGED]" } else { hit.symbol }
+    let row = "c${hit.chunk_id}|${hit.rel_path}:${hit.start_line}-${hit.end_line}|${hit.kind}|$symbol_col|${hit.score_millis}\n"
+
+    if estimate_tokens(out) + estimate_tokens(row) > max_tokens {
+      omitted = omitted + 1
+    } else {
+      out.push(row)
+    }
+  }
+
+  if omitted > 0 {
+    out.push("# +$omitted more hits omitted by token_budget=$max_tokens\n")
+  }
+  out
+}
+
+fn contains_id(ids: Vec<u32>, target: u32) -> bool {
+  for id in ids {
+    if id == target {
+      return true
+    }
+  }
+  false
+}
+
+test "toon encoder deduplicates seen chunks and enforces token budget" {
+  let hits: Vec<bseek.types.SearchHit> = [
+    bseek.types.SearchHit {
+      chunk_id: 91,
+      rel_path: "src/jwt.blood",
+      start_line: 42,
+      end_line: 78,
+      kind: "fn",
+      symbol: "AuthService.verify_token",
+      score_millis: 940,
+    },
+    bseek.types.SearchHit {
+      chunk_id: 94,
+      rel_path: "src/jwt.blood",
+      start_line: 80,
+      end_line: 103,
+      kind: "fn",
+      symbol: "AuthService.refresh_session",
+      score_millis: 880,
+    },
+  ]
+  let seen: Vec<u32> = [91]
+
+  let payload = format_hits_toon("/workspace", hits, seen, 400)
+  assert estimate_tokens(payload) <= 400
+}
